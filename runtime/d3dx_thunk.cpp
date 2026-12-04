@@ -13,6 +13,9 @@
 // The constant table is not invented either: it is the CTAB block that the
 // compiler put into the bytecode, read with bounds checks.
 #include "d3d9_thunk.h"
+#ifdef PORT_VKD3D_SHADER
+#include <vkd3d_shader.h>
+#endif
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -285,19 +288,83 @@ int compile_shader(const uint32_t *a, uint32_t *r) {
     const char *origin = "cache";
     std::lock_guard<std::mutex> guard(g_compile_lock);
     if (!read_file(base + ".dxcr", &response) || response.size() < 16) {
+#ifdef PORT_VKD3D_SHADER
         if (g_helper.empty()) {
-            write_file(base + ".dxcq", request);           // what a host run has to compile
-            LOGF("D3DX shader %s (%s %s, %u bytes, %u defines) is not in the cache %s", key.c_str(), profile, entry, (unsigned)length, (unsigned)define_count, g_cache_dir.c_str());
-            return stop("D3DXCompileShader: shader not in cache");
+            std::vector<struct vkd3d_shader_macro> vmacros(macros.size());
+            for (size_t i = 0; i < macros.size(); i++) {
+                vmacros[i].name = macros[i].first.c_str();
+                vmacros[i].value = macros[i].second.c_str();
+            }
+            struct vkd3d_shader_hlsl_source_info hlsl = {};
+            hlsl.type = VKD3D_SHADER_STRUCTURE_TYPE_HLSL_SOURCE_INFO;
+            hlsl.profile = profile;
+            hlsl.entry_point = entry;
+            struct vkd3d_shader_preprocess_info preproc = {};
+            preproc.type = VKD3D_SHADER_STRUCTURE_TYPE_PREPROCESS_INFO;
+            preproc.next = &hlsl;
+            preproc.macros = vmacros.empty() ? nullptr : vmacros.data();
+            preproc.macro_count = vmacros.size();
+            struct vkd3d_shader_compile_option opts[3] = {
+                { VKD3D_SHADER_COMPILE_OPTION_API_VERSION, VKD3D_SHADER_API_VERSION_1_19 },
+                { VKD3D_SHADER_COMPILE_OPTION_PACK_MATRIX_ORDER,
+                  (flags & (1u << 3)) ? (uint32_t)VKD3D_SHADER_COMPILE_OPTION_PACK_MATRIX_ROW_MAJOR
+                                      : (uint32_t)VKD3D_SHADER_COMPILE_OPTION_PACK_MATRIX_COLUMN_MAJOR },
+                { VKD3D_SHADER_COMPILE_OPTION_BACKWARD_COMPATIBILITY,
+                  (flags & (1u << 12)) ? (uint32_t)VKD3D_SHADER_COMPILE_OPTION_BACKCOMPAT_MAP_SEMANTIC_NAMES : 0u },
+            };
+            struct vkd3d_shader_compile_info info = {};
+            info.type = VKD3D_SHADER_STRUCTURE_TYPE_COMPILE_INFO;
+            info.next = &preproc;
+            info.source.code = g_base + source;
+            info.source.size = length;
+            info.source_type = VKD3D_SHADER_SOURCE_HLSL;
+            info.target_type = VKD3D_SHADER_TARGET_D3D_BYTECODE;
+            info.options = opts;
+            info.option_count = 3;
+            struct vkd3d_shader_code out_code = {};
+            char *msgs = nullptr;
+            int vrc = vkd3d_shader_compile(&info, &out_code, &msgs);
+            uint32_t hr = (vrc == VKD3D_OK && out_code.code && out_code.size > 0) ? S_OK_ : E_FAIL_;
+            uint32_t code_sz = (hr == S_OK_) ? (uint32_t)out_code.size : 0u;
+            uint32_t msg_sz = msgs ? (uint32_t)(strlen(msgs) + 1) : 0u;
+            response.clear();
+            response.insert(response.end(), { 'D', 'X', 'C', 'R' });
+            put32(response, hr);
+            put32(response, code_sz);
+            put32(response, msg_sz);
+            if (code_sz) {
+                const uint8_t *cp = (const uint8_t *)out_code.code;
+                response.insert(response.end(), cp, cp + code_sz);
+            }
+            if (msg_sz) {
+                const uint8_t *mp = (const uint8_t *)msgs;
+                response.insert(response.end(), mp, mp + msg_sz);
+            }
+            vkd3d_shader_free_shader_code(&out_code);
+            vkd3d_shader_free_messages(msgs);
+            if (hr != S_OK_) {
+                LOGF("D3DX vkd3d-shader failed (%s %s, vrc=%d, key=%.12s)", profile, entry, vrc, key.c_str());
+                return stop("D3DXCompileShader: vkd3d-shader failed");
+            }
+            write_file(base + ".dxcr", response);
+            origin = "vkd3d";
+        } else
+#endif
+        {
+            if (g_helper.empty()) {
+                write_file(base + ".dxcq", request);           // what a host run has to compile
+                LOGF("D3DX shader %s (%s %s, %u bytes, %u defines) is not in the cache %s", key.c_str(), profile, entry, (unsigned)length, (unsigned)define_count, g_cache_dir.c_str());
+                return stop("D3DXCompileShader: shader not in cache");
+            }
+            if (!write_file(base + ".dxcq", request)) return stop("D3DXCompileShader: cannot write request");
+            std::string command = g_helper + " '" + base + ".dxcq' '" + base + ".dxcr'";
+            int status = system(command.c_str());
+            if (status || !read_file(base + ".dxcr", &response) || response.size() < 16) {
+                LOGF("D3DX helper failed (status %d): %s", status, command.c_str());
+                return stop("D3DXCompileShader: compiler helper failed");
+            }
+            origin = "compiled";
         }
-        if (!write_file(base + ".dxcq", request)) return stop("D3DXCompileShader: cannot write request");
-        std::string command = g_helper + " '" + base + ".dxcq' '" + base + ".dxcr'";
-        int status = system(command.c_str());
-        if (status || !read_file(base + ".dxcr", &response) || response.size() < 16) {
-            LOGF("D3DX helper failed (status %d): %s", status, command.c_str());
-            return stop("D3DXCompileShader: compiler helper failed");
-        }
-        origin = "compiled";
     }
     uint32_t header[4]; memcpy(header, response.data(), 16);
     if (memcmp(response.data(), "DXCR", 4) || (uint64_t)16 + header[2] + header[3] > response.size())

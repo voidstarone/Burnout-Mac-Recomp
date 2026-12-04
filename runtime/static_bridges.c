@@ -1500,8 +1500,13 @@ static int sb_invoke_inner(const StaticBridge *b, uint32_t esp, uint32_t *eax, u
              * lifted `fstp` that consumes it. */
             double value;
             memcpy(&value, &ret.st0_bits, sizeof value);
+#ifdef PORT_LAZY_JIT
+            extern void ub_jit_fp_push(recomp_cpu_t *cpu, double val);
+            ub_jit_fp_push(&g_cpu_tls, value);
+#else
             fp_push_impl(g_st, &g_fp_top, value);
             g_st_i64[0] = 0;
+#endif
             if (st0_valid) *st0_valid = 1;
             if (st0_bits) *st0_bits = ret.st0_bits;
         }

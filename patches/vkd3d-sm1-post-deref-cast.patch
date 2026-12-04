@@ -1,0 +1,19 @@
+--- a/libs/vkd3d-shader/hlsl_codegen.c
++++ b/libs/vkd3d-shader/hlsl_codegen.c
+@@ -15591,6 +15591,17 @@
+     transform_derefs(ctx, replace_deref_path_with_offset, body);
+     simplify_exprs(ctx, body);
+     transform_derefs(ctx, clean_constant_deref_offset_srcs, body);
++    if (profile->major_version < 4)
++    {
++        replace_ir(ctx, lower_casts_to_int, body);
++        replace_ir(ctx, lower_trunc, body);
++        replace_ir(ctx, lower_comparison_operators, body);
++        if (ctx->profile->type == VKD3D_SHADER_TYPE_PIXEL)
++            replace_ir(ctx, lower_slt, body);
++        else
++            replace_ir(ctx, lower_cmp, body);
++    }
+ 
+     do
+         compute_liveness(ctx, body);

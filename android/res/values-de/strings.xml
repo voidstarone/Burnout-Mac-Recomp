@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Burnout Paradise</string>
+    <string name="subtitle_lazy">Clean-Room Lazy JIT für Android (v%1$s)</string>
+    <string name="btn_play">Spielen</string>
+    <string name="btn_import_folder">Ordner wählen</string>
+    <string name="btn_import_pack">Datenpaket (ZIP) wählen</string>
+    <string name="btn_clear_jit_cache">JIT-Cache leeren (%1$s)</string>
+    <string name="btn_clear_shader_cache">Shader-Cache leeren (%1$s)</string>
+    <string name="status_data_found">Spieldaten gefunden. Bereit zum Spielen.</string>
+    <string name="status_no_data">Noch keine Spieldaten. Bitte importiere deinen Burnout-Paradise-PC-Ordner (The Ultimate Box).</string>
+    <string name="status_cache_empty">leer</string>
+    <string name="status_jit_cache_cleared">JIT-Code-Cache geleert. Funktionen werden beim nächsten Start frisch kompiliert.</string>
+    <string name="status_shader_cache_cleared">Shader-Cache geleert. Shader werden beim nächsten Start direkt auf dem Gerät kompiliert.</string>
+    <string name="status_pack_unreadable">Datenpaket nicht lesbar.</string>
+    <string name="status_pack_unreadable_err">Datenpaket nicht lesbar: %1$s</string>
+    <string name="progress_copying">Kopiere %1$s … %2$.2f / %3$.2f GB%4$s</string>
+    <string name="progress_extracting">Entpacke %1$s … %2$.2f / %3$.2f GB%4$s</string>
+    <string name="help_text">Benötigt wird deine eigene PC-Installation von Burnout Paradise: The Ultimate Box (mit BurnoutParadise.exe, GLOBALBACKDROPS.BNDL und VEHICLES/; ca. 3,3 GB). Shader und dynamischer Soundbank-Code werden direkt auf dem Gerät kompiliert — kein PC-Capture nötig.\n\nImportiere über „Ordner wählen“, öffne ein ZIP/ZIP64-Datenpaket über „Datenpaket (ZIP) wählen“ oder kopiere die Dateien per USB nach:\n%1$s\n\nSpielstände und Caches: %2$s</string>
+    <string name="imp_missing_exe">In diesem Ordner fehlen BurnoutParadise.exe und VEHICLES/. Wähle deinen Burnout-Paradise-PC-Ordner (The Ultimate Box).</string>
+    <string name="imp_low_space">Zu wenig freier Speicher: %1$.1f GB nötig, %2$.1f GB frei.</string>
+    <string name="imp_low_space_extract">Zu wenig freier Speicher zum Entpacken: %1$.1f GB nötig, %2$.1f GB frei.</string>
+    <string name="imp_cancelled">Import abgebrochen.</string>
+    <string name="imp_extract_cancelled">Entpacken abgebrochen.</string>
+    <string name="imp_done">Import fertig: %1$d Dateien, %2$.2f GB.</string>
+    <string name="imp_failed">Import fehlgeschlagen: %1$s</string>
+    <string name="imp_extract_failed">Entpacken fehlgeschlagen: %1$s</string>
+    <string name="imp_pack_no_exe">Das Datenpaket enthält kein BurnoutParadise.exe.</string>
+    <string name="imp_pack_done">Datenpaket entpackt: %1$.2f GB.</string>
+    <string name="imp_zip_eof">unerwartetes Dateiende im ZIP</string>
+    <string name="imp_zip_too_small">Datei zu klein für ZIP</string>
+    <string name="imp_zip_no_cd">kein ZIP-Inhaltsverzeichnis gefunden</string>
+    <string name="imp_zip_bad_z64">ungültiger ZIP64-Header</string>
+    <string name="imp_zip_cd_too_large">ZIP-Verzeichnis zu groß: %1$d</string>
+    <string name="imp_zip_bad_entry">defekter ZIP-Eintrag bei Offset %1$d</string>
+    <string name="imp_zip_bad_local">defekter ZIP-Local-Header für %1$s</string>
+    <string name="imp_zip_bad_method">nicht unterstützte ZIP-Kompression (%1$d) für %2$s</string>
+    <string name="imp_write_failed">kann nicht schreiben: %1$s</string>
+</resources>

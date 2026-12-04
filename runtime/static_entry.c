@@ -379,16 +379,20 @@ static uint8_t *read_whole_file(const char *path, size_t *size_out) {
     return buf;
 }
 
-/* Load <game_root>/BurnoutPR.exe section for section at IMAGE_BASE. Read-only
- * access to the file; the original is never written. */
+/* Load <game_root>/BurnoutPR.exe (or BurnoutParadise.exe) section for section at IMAGE_BASE.
+ * Read-only access to the file; the original is never written. */
 static int load_image(const char *game_root) {
     char path[4096];
     snprintf(path, sizeof path, "%s/BurnoutPR.exe", game_root);
     size_t size = 0;
     uint8_t *file = read_whole_file(path, &size);
     if (!file) {
-        fprintf(stderr, "PORT_FATAL cannot read game image %s: %s\n", path,
-                strerror(errno));
+        snprintf(path, sizeof path, "%s/BurnoutParadise.exe", game_root);
+        file = read_whole_file(path, &size);
+    }
+    if (!file) {
+        fprintf(stderr, "PORT_FATAL cannot read game image %s/BurnoutParadise.exe (or BurnoutPR.exe): %s\n",
+                game_root, strerror(errno));
         return -1;
     }
     if (size < 0x40 || file[0] != 'M' || file[1] != 'Z') {
@@ -1194,12 +1198,212 @@ void port_dispatch_next(void) {
 }
 /* Run guest code from `va` until control reaches `sentinel` (the return
  * address the caller pushed). */
+#ifdef PORT_LAZY_JIT
+#include <stddef.h>
+
+extern int ub_jit_init(const char *cache_dir, uint32_t exe_base, const uint8_t *exe_ptr,
+                       uint32_t exe_size, const uint32_t *override_vas, uint32_t override_count,
+                       const uint32_t *hook_vas, uint32_t hook_count);
+extern void ub_jit_call(recomp_cpu_t *cpu, size_t mem_base, uint32_t target_va, uint32_t expected_ret);
+extern int ub_jit_call_until(recomp_cpu_t *cpu, size_t mem_base, uint32_t target_va,
+                             uint32_t expected_ret, uint32_t esp_limit);
+extern void ub_jit_run_unwrapped(recomp_cpu_t *cpu, size_t mem_base, uint32_t target_va,
+                                 uint32_t expected_ret);
+
+_Static_assert(offsetof(recomp_cpu_t, c_eax) == 0, "c_eax offset");
+_Static_assert(offsetof(recomp_cpu_t, c_ecx) == 4, "c_ecx offset");
+_Static_assert(offsetof(recomp_cpu_t, c_edx) == 8, "c_edx offset");
+_Static_assert(offsetof(recomp_cpu_t, c_esp) == 12, "c_esp offset");
+_Static_assert(offsetof(recomp_cpu_t, c_ebx) == 16, "c_ebx offset");
+_Static_assert(offsetof(recomp_cpu_t, c_esi) == 20, "c_esi offset");
+_Static_assert(offsetof(recomp_cpu_t, c_edi) == 24, "c_edi offset");
+_Static_assert(offsetof(recomp_cpu_t, c_ebp) == 28, "c_ebp offset");
+_Static_assert(offsetof(recomp_cpu_t, c_flag_k) == 32, "c_flag_k offset");
+_Static_assert(offsetof(recomp_cpu_t, c_flag_a) == 36, "c_flag_a offset");
+_Static_assert(offsetof(recomp_cpu_t, c_cur_func) == 48, "c_cur_func offset");
+_Static_assert(offsetof(recomp_cpu_t, c_fs_base) == 52, "c_fs_base offset");
+_Static_assert(offsetof(recomp_cpu_t, c_gs_base) == 56, "c_gs_base offset");
+_Static_assert(offsetof(recomp_cpu_t, c_mxcsr) == 60, "c_mxcsr offset");
+_Static_assert(offsetof(recomp_cpu_t, c_fp_sp) == 76, "c_fp_sp offset");
+_Static_assert(offsetof(recomp_cpu_t, c_fp_top) == 80, "c_fp_top offset");
+_Static_assert(offsetof(recomp_cpu_t, c_fpu_cw) == 84, "c_fpu_cw offset");
+_Static_assert(offsetof(recomp_cpu_t, c_mm) == 88, "c_mm offset");
+_Static_assert(offsetof(recomp_cpu_t, c_xmm) == 160, "c_xmm offset");
+_Static_assert(offsetof(recomp_cpu_t, c_st_win) == 1344, "c_st_win offset");
+
+const recomp_dispatch_entry_t recomp_dispatch_table[] = { { 0, NULL } };
+const uint32_t recomp_dispatch_count = 0;
+
+static void static_dinput_thunk(void);
+static void static_wbem_thunk(void);
+extern int port_skip_online_login, port_skip_online_args, port_skip_online_keep;
+extern int port_skip_online_error, port_auto_confirm_frames;
+void port_auto_confirm(unsigned frames);
+int port_added_vehicles(const uint32_t **ids);
+int port_is_added_vehicle(uint32_t lo, uint32_t hi);
+int port_guest_stdcall(uint32_t va, const uint32_t *args, uint32_t count, uint32_t *result);
+
+static const uint32_t g_ub_override_vas[] = {
+    0x005E9980u, /* skip-online-login */
+    0x005D2490u, /* skip-online-error (when called from 0x005EC101) */
+    0x0050C280u, /* grant-added-vehicles */
+    0x006FC030u, /* added-vehicles-no-pack */
+};
+
+int ub_jit_is_override_va(uint32_t va) {
+    for (size_t i = 0; i < sizeof(g_ub_override_vas) / sizeof(g_ub_override_vas[0]); i++) {
+        if (g_ub_override_vas[i] == va) return 1;
+    }
+    return 0;
+}
+
+int ub_jit_is_dyn_va(uint32_t va) {
+    /* Allow dynamic heap code (Burnout AEMS sound banks) outside PE image and thunk/trap pools. */
+    if (va < 0x10000000u || va >= 0x5FFF0000u) return 0;
+    if (d3d9t_is_trap(va)) return 0;
+    if (va >= THUNK_BASE && va < THUNK_BASE + MAX_IMPORTS * THUNK_STRIDE) return 0;
+    return 1;
+}
+
+int ub_machine_yield(void) {
+    st_machine_yield();
+    return 0;
+}
+
+void recomp_hook(uint32_t va) {
+    (void)va;
+}
+
+void ub_jit_fatal_unresolved(uint32_t va, uint32_t from) {
+    g_cur_func = from;
+    unlifted_target(va);
+}
+
+void ub_jit_fatal_unimpl(uint32_t va, const char *desc) {
+    named_stop("jit-unimpl", "ubjit", desc ? desc : "?", va);
+}
+
+int ub_jit_try_host(uint32_t va, uint32_t expected_ret, uint32_t *next_va, int *abandoned) {
+    (void)expected_ret;
+    *abandoned = 0;
+    recomp_cpu_t *cpu = &g_cpu_tls;
+
+    /* 1. D3D9 / D3DX / DirectSound COM traps */
+    if (d3d9t_is_trap(va)) {
+        cpu->c_dispatch_count++;
+        cpu->c_pending_trap = va;
+        static_d3d9_thunk();
+        *next_va = g_next;
+        return 1;
+    }
+    /* 2. WMI & DirectInput COM traps */
+    if (va >= 0x6e3f0000u && va < 0x6e400000u) {
+        cpu->c_dispatch_count++;
+        cpu->c_pending_trap = va;
+        static_wbem_thunk();
+        *next_va = g_next;
+        return 1;
+    }
+    if (va >= 0x6e000000u && va < 0x6e400000u) {
+        cpu->c_dispatch_count++;
+        cpu->c_pending_trap = va;
+        static_dinput_thunk();
+        *next_va = g_next;
+        return 1;
+    }
+    /* 3. Fast Win32 API import thunk */
+    if (va >= THUNK_BASE && va < THUNK_BASE + MAX_IMPORTS * THUNK_STRIDE) {
+        uint32_t i = (va - THUNK_BASE) / THUNK_STRIDE;
+        if (i < g_import_count && THUNK_BASE + i * THUNK_STRIDE == va && g_imports[i].thunk == va) {
+            cpu->c_dispatch_count++;
+            cpu->c_pending_import = (int)i;
+            g_bridge_abandon = 0;
+            static_import_thunk();
+            if (g_bridge_abandon) { g_bridge_abandon = 0; *abandoned = 1; }
+            *next_va = g_next;
+            return 1;
+        }
+    }
+    /* 4. Behavioral port patches (mirrors tools/port_patches.py without modifying game binaries) */
+    if (va == 0x005E9980u && port_skip_online_login) {
+        uint32_t self = g_esi, saved_edi = g_edi;
+        uint32_t args[3] = {
+            (uint32_t)(port_skip_online_args & 0xFF),
+            (uint32_t)((port_skip_online_args >> 8) & 0xFF),
+            (uint32_t)((port_skip_online_args >> 16) & 0xFF)
+        };
+        uint32_t result = 0;
+        if (!port_skip_online_keep) MEM32(self + 0xD0u) = MEM32(g_edi);
+        g_edi = self;
+        port_guest_stdcall(0x005E9EC0u, args, 3, &result);
+        g_edi = saved_edi;
+        *next_va = MEM32(g_esp);
+        g_esp += 4;
+        return 1;
+    }
+    if (va == 0x005D2490u && port_skip_online_error && MEM32(g_esp) == 0x005EC101u) {
+        ub_jit_run_unwrapped(&g_cpu_tls, (size_t)g_flat, 0x005D2490u, 0x005EC101u);
+        port_auto_confirm((unsigned)port_auto_confirm_frames);
+        *next_va = 0x005EC101u;
+        return 1;
+    }
+    if (va == 0x0050C280u) {
+        const uint32_t *ids = NULL;
+        int n = port_added_vehicles(&ids);
+        if (n > 0) {
+            MEM32(0x00B2F18Cu) = 141u;
+            uint32_t game = MEM32(g_esp + 4u), own = game + 0x170u;
+            uint32_t saved[8] = { g_eax, g_ebx, g_ecx, g_edx, g_esi, g_edi, g_ebp, g_esp };
+            for (int i = 0; i < n; i++) {
+                uint32_t lo = ids[2 * i], hi = ids[2 * i + 1], cnt = MEM32(own + 0x2A0u), have = 0;
+                for (uint32_t k = 0; k < cnt && k < 0x200u; k++)
+                    if (MEM32(own + 0x2B8u + 24u * k) == lo && MEM32(own + 0x2BCu + 24u * k) == hi) { have = 1; break; }
+                if (!have) {
+                    uint32_t args[4] = { game, lo, hi, 0 }, r = 0;
+                    port_guest_stdcall(0x00508040u, args, 4, &r);
+                    if (r) MEM8(r + 10u) = 1;
+                }
+            }
+            g_eax = saved[0]; g_ebx = saved[1]; g_ecx = saved[2]; g_edx = saved[3];
+            g_esi = saved[4]; g_edi = saved[5]; g_ebp = saved[6]; g_esp = saved[7];
+        }
+        return 0; /* run original body of 0x0050C280 via unwrapped_table */
+    }
+    if (va == 0x006FC030u) {
+        if (port_is_added_vehicle(MEM32(g_ecx), MEM32(g_ecx + 4u))) {
+            g_eax = 0x26u;
+            *next_va = MEM32(g_esp);
+            g_esp += 4;
+            return 1;
+        }
+        return 0;
+    }
+    /* 5. General import lookup fallback (registry export addresses) */
+    if (va >= 0x10000000u) {
+        recomp_func_t fn = recomp_lookup_import(va);
+        if (fn) {
+            cpu->c_dispatch_count++;
+            g_bridge_abandon = 0;
+            fn();
+            if (g_bridge_abandon) { g_bridge_abandon = 0; *abandoned = 1; }
+            *next_va = g_next;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+void port_run_guest(uint32_t va, uint32_t sentinel) {
+    ub_jit_call(&g_cpu_tls, (size_t)g_flat, va, sentinel);
+}
+#else
 void port_run_guest(uint32_t va, uint32_t sentinel) {
     RECOMP_CPU_ENTER();
     g_next = va;
     while (g_next != sentinel) port_dispatch_next();
     RECOMP_CPU_LEAVE();
 }
+#endif
 
 #endif
 
@@ -1222,6 +1426,9 @@ void port_run_guest(uint32_t va, uint32_t sentinel) {
 /* Run guest code from `va`. 0 = it returned to `sentinel`; 1 = control left the
  * nested level (esp above `esp_limit`) without returning: abandoned. */
 static int port_run_guest_until(uint32_t va, uint32_t sentinel, uint32_t esp_limit) {
+#ifdef PORT_LAZY_JIT
+    return ub_jit_call_until(&g_cpu_tls, (size_t)g_flat, va, sentinel, esp_limit);
+#else
     RECOMP_CPU_ENTER();
     int left = 0;
     g_next = va;
@@ -1232,6 +1439,7 @@ static int port_run_guest_until(uint32_t va, uint32_t sentinel, uint32_t esp_lim
     }
     RECOMP_CPU_LEAVE();
     return left;
+#endif
 }
 static void seh_build_context(uint32_t ctx, uint32_t eip, uint32_t esp) {
     memset(g_flat + ctx, 0, 0x2CC);
@@ -1241,7 +1449,11 @@ static void seh_build_context(uint32_t ctx, uint32_t eip, uint32_t esp) {
     c[0x9C / 4] = g_edi; c[0xA0 / 4] = g_esi; c[0xA4 / 4] = g_ebx;
     c[0xA8 / 4] = g_edx; c[0xAC / 4] = g_ecx; c[0xB0 / 4] = g_eax;
     c[0xB4 / 4] = g_ebp; c[0xB8 / 4] = eip; c[0xBC / 4] = 0x23;
+#ifdef PORT_LAZY_JIT
+    c[0xC0 / 4] = g_flag_k | 0x202u;
+#else
     c[0xC0 / 4] = recomp_eflags(g_flag_k, g_flag_a, g_flag_b, g_flag_cf, 1);
+#endif
     c[0xC4 / 4] = esp; c[0xC8 / 4] = 0x2B;
 }
 /* handler(record, frame, context, dispatcher_context), cdecl. Returns 1 when abandoned. */
@@ -1315,7 +1527,11 @@ int static_raise_exception(const uint32_t *a, uint32_t *r) {
             g_edi = c[0x9C / 4]; g_esi = c[0xA0 / 4]; g_ebx = c[0xA4 / 4];
             g_edx = c[0xA8 / 4]; g_ecx = c[0xAC / 4]; g_eax = c[0xB0 / 4];
             g_ebp = c[0xB4 / 4]; g_next = c[0xB8 / 4]; g_esp = c[0xC4 / 4];
+#ifdef PORT_LAZY_JIT
+            g_flag_k = c[0xC0 / 4]; g_flag_a = 0; g_flag_b = 0; g_flag_cf = c[0xC0 / 4] & 1u;
+#else
             g_flag_k = FK_EFLAGS; g_flag_a = c[0xC0 / 4]; g_flag_b = 0; g_flag_cf = c[0xC0 / 4] & 1u;
+#endif
             g_bridge_abandon = 1;
             return GM_OK;
         }
@@ -1859,7 +2075,11 @@ static void hb_cpu_state(void *cpu, uint32_t *out) {
     out[0] = g_eax; out[1] = g_ecx; out[2] = g_edx; out[3] = g_ebx;
     out[4] = g_esp; out[5] = g_ebp; out[6] = g_esi; out[7] = g_edi;
     out[8] = g_last_eip ? g_last_eip : g_cur_func;
+#ifdef PORT_LAZY_JIT
+    out[9] = g_flag_k | 0x202u;
+#else
     out[9] = recomp_eflags(g_flag_k, g_flag_a, g_flag_b, g_flag_cf, 0);
+#endif
 }
 static void hb_guest_read(uint32_t address, void *out, uint32_t size) {
     if (gm_read(g_mem, address, out, size)) longjmp(g_hb_fault, 1);
@@ -2242,8 +2462,24 @@ static int setup_process(const char *game_root, const char *user_root,
     g_fs_base = g_teb;
     g_fpu_cw = 0x037Fu;
     g_mxcsr = 0x1F80u;
+#ifdef PORT_LAZY_JIT
+    g_cpu_tls.c_fp_sp = RECOMP_X87_SLOTS / 2;
+    g_flag_k = 0x202u;
+    g_flag_a = g_flag_b = g_flag_cf = 0;
+    {
+        char jcache[1024];
+        const char *env_jc = getenv("PORT_JIT_CACHE");
+        if (env_jc && *env_jc) snprintf(jcache, sizeof jcache, "%s", env_jc);
+        else snprintf(jcache, sizeof jcache, "%s/jit_cache", user_root);
+        mkdir(jcache, 0755);
+        ub_jit_init(jcache, IMAGE_BASE, g_flat + IMAGE_BASE, g_image_size,
+                    g_ub_override_vas, (uint32_t)(sizeof(g_ub_override_vas) / sizeof(g_ub_override_vas[0])),
+                    NULL, 0);
+    }
+#else
     g_flag_k = FK_NONE;
     g_flag_a = g_flag_b = g_flag_cf = 0;
+#endif
     g_cur_func = 0;
     return 0;
 }
@@ -2438,8 +2674,18 @@ int port_set_native_window(void *window, int width, int height) {
 
 int port_entry_ex(const char *game_root, const char *user_root,
                   const char *nls_path) {
+    char auto_nls[1024] = "";
     if (game_root) load_port_env(game_root);
     if (!nls_path) nls_path = getenv("PORT_NLS");
+    if (!nls_path && game_root) {
+        struct stat st;
+        snprintf(auto_nls, sizeof auto_nls, "%s/../nls/c_1252.nls", game_root);
+        if (stat(auto_nls, &st) == 0 && st.st_size > 0) nls_path = auto_nls;
+        else {
+            snprintf(auto_nls, sizeof auto_nls, "%s/nls/c_1252.nls", game_root);
+            if (stat(auto_nls, &st) == 0 && st.st_size > 0) nls_path = auto_nls;
+        }
+    }
     if (port_setup(game_root, user_root, nls_path)) return -1;
 
     /* SecuROM/packed originals: the PE entry is in the wrapper (.bind); start at
@@ -2448,14 +2694,30 @@ int port_entry_ex(const char *game_root, const char *user_root,
      * from its real entry; nothing is decrypted or faked. */
     {
         const char *oep = getenv("PORT_OEP");
-        if (oep && *oep) { g_entry_va = (uint32_t)strtoul(oep, NULL, 0); fprintf(stderr, "PORT_OEP override entry -> 0x%08X\n", g_entry_va); }
+        if (oep && *oep) {
+            g_entry_va = (uint32_t)strtoul(oep, NULL, 0);
+            fprintf(stderr, "PORT_OEP override entry -> 0x%08X\n", g_entry_va);
+        } else {
+            /* Auto-detect Burnout Paradise: The Ultimate Box Steam 1.1.0.0 (.bind wrapper -> plaintext OEP 0x009AA04B). */
+            int has_bind = 0;
+            for (uint32_t i = 0; i < g_section_count; i++) {
+                if (strcmp(g_sections[i].name, ".bind") == 0) { has_bind = 1; break; }
+            }
+            if (has_bind && g_image_size > 0x005AA04Bu && g_flat[0x009AA04Bu] == 0xE8u) {
+                g_entry_va = 0x009AA04Bu;
+                fprintf(stderr, "PORT_OEP auto-detected Ultimate Box OEP -> 0x%08X\n", g_entry_va);
+            }
+        }
     }
+#ifndef PORT_LAZY_JIT
     /* The entry point is a translated function like any other; call it through
      * the dispatch table so a missing body is the same named trap. */
     recomp_func_t entry = recomp_lookup(g_entry_va);
     if (!entry) {
         named_stop("entry-missing", "?", "?", g_entry_va);
     }
+    (void)entry;
+#endif
     fprintf(stderr, "PORT_ENTRY call 0x%08X esp=0x%08X\n", g_entry_va, g_esp);
     fflush(stderr);
     {
@@ -2483,7 +2745,9 @@ int port_entry_ex(const char *game_root, const char *user_root,
      * stop, not via the sentinel. Pushing a return address shifted the guest's
      * esp 4 bytes below the oracle and propagated into every stack-derived
      * pointer -- the sole cause of the .trace divergence at dispatch ~488. */
+#ifndef PORT_LAZY_JIT
     (void)entry;
+#endif
     port_run_guest(g_entry_va, RECOMP_RETADDR);
     st_machine_unlock();
     fprintf(stderr, "PORT_ENTRY returned eax=0x%08X esp=0x%08X\n", g_eax, g_esp);

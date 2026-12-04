@@ -1,17 +1,27 @@
-# Burnout Paradise: The Ultimate Box – Android port (build it yourself)
+# Burnout Paradise: The Ultimate Box – Android port
 
 The PC version of **Burnout Paradise: The Ultimate Box** as a native Android app (arm64), playable
-offline. The port is a **static recompilation**: the x86 code of `BurnoutParadise.exe` is translated
-ahead of time to C and compiled for ARM64. A Windows runtime written for this project replaces
-kernel32/user32/Winsock/DirectInput/XInput, Direct3D 9 runs on Vulkan through DXVK, and sound goes
-through AAudio. No emulator, no Wine, no Box64 on the device.
+offline. A Windows runtime written for this project replaces kernel32/user32/Winsock/DirectInput/XInput,
+Direct3D 9 runs on Vulkan through DXVK (with automatic Vulkan 1.1+ fallback), and sound goes through
+AAudio. No emulator, no Wine, no Box64 on the device.
 
-**There is no prebuilt APK here and nothing from the game.** You build the APK yourself from
-**your own** Steam copy: the build translates your EXE on your machine. This repository only holds
-tools, the runtime and a list of function addresses (no game code). The game data (bundles, sounds,
-videos …) is copied from your copy to the device. The APK you build contains code recompiled from
-your EXE, so it is for you, not for sharing. Burnout Paradise is © Electronic Arts / Criterion Games;
-this project is not affiliated with or endorsed by them.
+There are **two ways to run this port** — both require **your own** Steam copy of
+*Burnout Paradise: The Ultimate Box*:
+
+1. **Clean-Room Lazy JIT APK (prebuilt on GitHub Releases, zero PC build needed):**
+   `BurnoutParadise-Android-Lazy-<version>.apk` contains **no game code, no lifted functions, no
+   pre-compiled shaders, and no game assets**. It includes a bilingual (English/German) Launcher +
+   folder/ZIP importer, compiles x86-32 code (including dynamic AEMS sound-bank code) on-device with
+   a Cranelift JIT (`jit/`, persisted on disk), and compiles HLSL shaders on-device with
+   `vkd3d-shader` (`469/469` shaders verified). Just install the APK and import your PC game folder
+   or ZIP.
+2. **Static AOT Recompilation (build it yourself for maximum FPS):**
+   Run `./build.sh` in Docker to translate `BurnoutParadise.exe` ahead of time to C and compile it
+   for ARM64. Because an AOT APK contains code recompiled from your EXE, it is strictly for personal
+   use and not for sharing.
+
+Burnout Paradise is © Electronic Arts / Criterion Games; this project is not affiliated with or
+endorsed by them.
 
 *Deutsche Version: [README.de.md](README.de.md)*
 
@@ -39,9 +49,10 @@ City, junkyard, paint shop, map, the built-in gamepad, and the game language fol
 language. The full build path of this repository was run end to end (lift, capture, ARM64 build,
 APK) and the resulting APK was played on the device.
 
-| Device | GPU | Result |
-|---|---|---|
-| AYN Odin 3 (Android 15) | Adreno 830 | 56–60 fps driving (60 Hz mode, 2-minute measurement); 92–105 fps in the 120 Hz mode (short drive) |
+| Device | GPU | Mode | Result |
+|---|---|---|---|
+| AYN Odin 3 (Android 15) | Adreno 830 (Vulkan 1.3) | Static AOT | 56–60 fps driving (60 Hz mode, 2-minute measurement); 92–105 fps in the 120 Hz mode (short drive) |
+| Alldocube iPlay 60 Mini Turbo (Android 14) | Adreno 710 (Vulkan 1.1) | Clean-Room Lazy JIT | Menus 27–43 fps, 3D Paradise City live (469/469 shaders compiled on-device, 5 dynamic AEMS audio funcs JIT-compiled, AAudio 48 kHz stereo; 3.4–3.7 fps on midrange Cortex-A78 @ 2.2 GHz) |
 
 Not measured yet: long sessions with heavy traffic and many crashes.
 
@@ -155,12 +166,14 @@ again):
 
 ## For developers
 
-- `runtime/` Windows runtime (memory, threads with a fair single-guest-CPU scheduler, files,
-  registry, locale, Winsock, DirectInput/XInput/WMI, DirectSound → AAudio, Direct3D 9 → DXVK,
-  D3DX shader cache), `android/` the NativeActivity app, `tools/` lifter driver, trampoline pass,
-  port patches, dynamic-code pack, APK packaging, `tools/d3dxcc` (shader compiler host for Wine),
-  `tools/remastered_cars` the vehicle converter, `seeds/` the function list, `patches/` pcrecomp and
-  DXVK changes, `docker/` the builder image, `scripts/` the build and device scripts.
+- `jit/` clean-room x86-32 → ARM64 Cranelift Lazy JIT (`libubjit.a`), `runtime/` Windows runtime
+  (memory, threads with a fair single-guest-CPU scheduler, files, registry, locale, Winsock,
+  DirectInput/XInput/WMI, DirectSound → AAudio, Direct3D 9 → DXVK with Vulkan 1.1+ fallback,
+  D3DX on-device `vkd3d-shader` compiler & shader cache), `android/` bilingual EN/DE Launcher +
+  NativeActivity app, `tools/` lifter driver, trampoline pass, port patches, dynamic-code pack,
+  APK packaging, `tools/d3dxcc` (shader compiler host for AOT/Wine), `tools/remastered_cars` the
+  vehicle converter, `seeds/` the function list, `patches/` pcrecomp, DXVK, and vkd3d changes,
+  `docker/` the builder image, `scripts/` the build and device scripts.
 - How it fits together: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 - Before pushing a fork or a pull request, run `python3 scripts/audit-clean-tree.py`: it fails on
   game files, binaries, private paths and keys.

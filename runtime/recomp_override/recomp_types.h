@@ -85,6 +85,43 @@ typedef union {
 
 #define ICALL_TRACE_SIZE 128
 
+#ifdef PORT_LAZY_JIT
+#define RECOMP_X87_SLOTS 256
+
+/* Exact C-ABI prefix matching `jit/src/cpu.rs::RecompCpu` byte-for-byte,
+ * followed by Burnout C-runtime-only fields. Verified by _Static_assert in static_entry.c. */
+typedef struct recomp_cpu {
+    uint32_t c_eax, c_ecx, c_edx, c_esp, c_ebx, c_esi, c_edi, c_ebp;
+    uint32_t c_flag_k, c_flag_a, c_flag_b, c_flag_cf;
+    uint32_t c_cur_func;
+    uint32_t c_fs_base, c_gs_base;
+    uint32_t c_mxcsr;
+    uint32_t c_icall_trace_idx, c_icall_count;
+    uint32_t c_backedges;
+    int      c_fp_sp;
+    int      c_fp_top;
+    uint16_t c_fpu_cw;
+    uint16_t _pad0;
+    uint64_t c_mm[8];
+    uint64_t _pad1;
+    _Alignas(16) xmm_t c_xmm[8];
+    uint32_t c_icall_trace[ICALL_TRACE_SIZE];
+    uint32_t c_icall_from[ICALL_TRACE_SIZE];
+    void    *c_host[4];
+    double   c_st_win[RECOMP_X87_SLOTS];
+    int64_t  c_st_i64_win[RECOMP_X87_SLOTS];
+    /* Burnout C-runtime-only fields (not accessed by JIT machine code) */
+    uint32_t c_next;
+    uint32_t c_es_base;
+    uint32_t c_alias_entry;
+    uint32_t c_pending_trap;
+    int      c_pending_import;
+    uint64_t c_dispatch_count;
+    uint16_t c_seg_cs, c_seg_ds, c_seg_es, c_seg_fs, c_seg_gs, c_seg_ss;
+    double   c_st[8];
+    int64_t  c_st_i64[8];
+} recomp_cpu_t;
+#else
 typedef struct recomp_cpu {
     /* integer state: touched by every function */
     uint32_t c_eax, c_ecx, c_edx, c_ebx, c_esp, c_ebp, c_esi, c_edi;
@@ -110,6 +147,7 @@ typedef struct recomp_cpu {
     uint32_t c_icall_trace[ICALL_TRACE_SIZE];
     uint32_t c_icall_from[ICALL_TRACE_SIZE];
 } recomp_cpu_t;
+#endif
 
 extern RECOMP_TLS recomp_cpu_t g_cpu_tls;
 

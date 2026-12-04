@@ -27,7 +27,7 @@ FORBIDDEN_PATTERNS = [
     (re.compile(r"port/private|port/evidence"), "private workspace reference"),
 ]
 
-SKIP_DIRS = {".git", "work", "out", "mods", "third_party", "__pycache__"}
+SKIP_DIRS = {".git", "work", "out", "mods", "third_party", "__pycache__", "target"}
 
 # Self-exemption: this audit script defines the forbidden regexes themselves.
 SELF_REL = Path("scripts/audit-clean-tree.py")

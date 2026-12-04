@@ -34,7 +34,12 @@ RECOMP_TLS recomp_cpu_t g_cpu_tls = {
     .c_mxcsr = 0x1F80u,       /* x86 MXCSR reset value */
     .c_seg_cs = 0x23, .c_seg_ds = 0x2B, .c_seg_es = 0x2B,
     .c_seg_fs = 0x53, .c_seg_gs = 0x2B, .c_seg_ss = 0x2B,
+#ifdef PORT_LAZY_JIT
+    .c_fp_sp = RECOMP_X87_SLOTS / 2,
+    .c_flag_k = 0x202u
+#else
     .c_flag_k = FK_NONE
+#endif
 };
 
 /* ---- process-wide: one flat guest address space for every guest thread ---- */

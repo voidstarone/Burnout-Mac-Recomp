@@ -575,7 +575,12 @@ static void *st_thread_main(void *arg) {
     g_fp_top = 0;
     g_fpu_cw = 0x037Fu;
     g_mxcsr = 0x1F80u;
+#ifdef PORT_LAZY_JIT
+    g_cpu_tls.c_fp_sp = RECOMP_X87_SLOTS / 2;
+    g_flag_k = 0x202u;
+#else
     g_flag_k = FK_NONE;
+#endif
     g_flag_a = g_flag_b = g_flag_cf = 0;
     g_alias_entry = 0;
     g_icall_count = 0;

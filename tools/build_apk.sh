@@ -48,8 +48,8 @@ API=29
 MIN_SDK=29
 TARGET_SDK=36
 PKG=dev.plum.burnoutport
-VERSION_CODE=2
-VERSION_NAME=0.2-a17
+VERSION_CODE=3
+VERSION_NAME=0.2.0
 JOBS=6
 CLEAN=0
 WITH_STATIC=1
@@ -268,6 +268,10 @@ if [ "$WITH_DXVK" = 1 ]; then
             cp -f "$f" "$LIBDIR/"
         done
     fi
+    if [ -n "${DXVK_VK11_SO:-}" ] && [ -f "$DXVK_VK11_SO" ]; then
+        log "packaging DXVK Vulkan 1.1 fallback: $(basename "$DXVK_VK11_SO")"
+        cp -f "$DXVK_VK11_SO" "$LIBDIR/libdxvk_d3d9_vk11.so"
+    fi
 else
     log "--no-dxvk: DXVK libraries not packaged"
 fi
@@ -348,31 +352,65 @@ log "aapt2 compile (resources)"
 rm -rf "$WORK/res" && mkdir -p "$WORK/res"
 "$BT/aapt2" compile --dir "$APP_DIR/res" -o "$WORK/res/" >/dev/null
 
-log "aapt2 link (manifest + resources -> unsigned base.apk)"
+log "aapt2 link (manifest + resources -> unsigned base.apk + R.java)"
 UNSIGNED="$WORK/base-unsigned.apk"
 rm -f "$UNSIGNED"
+rm -rf "$WORK/gen-java" "$WORK/classes" "$WORK/dex"
+mkdir -p "$WORK/gen-java" "$WORK/classes" "$WORK/dex"
 "$BT/aapt2" link \
     -o "$UNSIGNED" \
     -I "$PLATFORM" \
     --manifest "$APP_DIR/AndroidManifest.xml" \
+    --java "$WORK/gen-java" \
     --min-sdk-version "$MIN_SDK" \
     --target-sdk-version "$TARGET_SDK" \
     --version-code "$VERSION_CODE" --version-name "$VERSION_NAME" \
     --auto-add-overlay \
     "$WORK"/res/*.flat
 
+if [ -d "$APP_DIR/java" ]; then
+    log "javac + d8 (bilingual EN/DE LauncherActivity + GameImporter -> classes.dex)"
+    JAVAC="$(command -v javac)"
+    [ -x "$JAVAC" ] || die "javac not found"
+    find "$APP_DIR/java" "$WORK/gen-java" -name '*.java' > "$WORK/java-sources.txt"
+    "$JAVAC" --release 11 -encoding UTF-8 -classpath "$PLATFORM" \
+        -d "$WORK/classes" @"$WORK/java-sources.txt"
+    "$BT/d8" --min-api "$MIN_SDK" --lib "$PLATFORM" --output "$WORK/dex" \
+        $(find "$WORK/classes" -name '*.class')
+fi
+
 # ---------------------------------------------------------------------------
-# 6. add the native libs (STORED, aligned later)
+# 6. add classes.dex, bundled LGPL Wine NLS assets, and native libs (STORED)
 # ---------------------------------------------------------------------------
-log "adding native libs to the APK (uncompressed)"
-"$PYTHON" - "$UNSIGNED" "$LIBDIR" <<'PY'
+log "adding classes.dex, NLS assets, and native libs to the APK"
+NLS_DIR="${NLS_DIR:-/opt/nls}"
+"$PYTHON" - "$UNSIGNED" "$LIBDIR" "$WORK/dex" "$NLS_DIR" <<'PY'
 import pathlib
 import sys
 import zipfile
 
-apk, libdir = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+apk = pathlib.Path(sys.argv[1])
+libdir = pathlib.Path(sys.argv[2])
+dexdir = pathlib.Path(sys.argv[3])
+nlsdir = pathlib.Path(sys.argv[4])
 DATE_TIME = (1980, 1, 1, 0, 0, 0)  # fixed: byte-identical rebuilds
 total = 0
+with zipfile.ZipFile(apk, "a", zipfile.ZIP_DEFLATED) as zf:
+    for dex in sorted(dexdir.glob("*.dex")):
+        zi = zipfile.ZipInfo(dex.name, date_time=DATE_TIME)
+        zi.compress_type = zipfile.ZIP_DEFLATED
+        zi.external_attr = 0o644 << 16
+        zf.writestr(zi, dex.read_bytes())
+        print(f"[build_apk]   + {dex.name} ({dex.stat().st_size} bytes)")
+    for nls_name in ("c_1252.nls", "sortdefault.nls"):
+        nls_path = nlsdir / nls_name
+        if nls_path.is_file():
+            arc = f"assets/nls/{nls_name}"
+            zi = zipfile.ZipInfo(arc, date_time=DATE_TIME)
+            zi.compress_type = zipfile.ZIP_DEFLATED
+            zi.external_attr = 0o644 << 16
+            zf.writestr(zi, nls_path.read_bytes())
+            print(f"[build_apk]   + {arc} ({nls_path.stat().st_size} bytes)")
 with zipfile.ZipFile(apk, "a", zipfile.ZIP_STORED) as zf:
     for so in sorted(libdir.glob("*.so")):
         arcname = f"lib/arm64-v8a/{so.name}"

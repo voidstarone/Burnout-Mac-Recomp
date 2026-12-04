@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.2.0 — 2026-12-05
+Clean-room on-device **Lazy JIT** release — distributable APK with zero game code or assets.
+- **On-device x86-32 Cranelift Lazy JIT (`jit/`, `libubjit.a`)**: translates `BurnoutParadise.exe`
+  functions on demand to ARM64 machine code with inline NEON SIMD (`movaps`, `addps`/`mulps`/
+  `subps`/`divps`, `shufps`, `pshufd`, `unpcklps`/`unpckhps`), persistent ASLR-safe relocatable disk
+  cache (`ubjit-v2-<arch>-<sha16>.bin`), and cooperative single-guest-CPU yielding.
+- **Dynamic heap AEMS sound-bank JIT**: automatically compiles relocated runtime audio x86 code in
+  guest heap memory with fast sampled byte-fingerprint validation — eliminating the 45-minute PC
+  capture run and `code-topup.sh` in Lazy JIT mode.
+- **On-device HLSL → D3DBC shader compiler (`vkd3d 1.19` + `patches/vkd3d-sm1-post-deref-cast.patch`)**:
+  compiles all 469 Burnout Paradise `vs_3_0`/`ps_3_0` shaders directly on the Android device and
+  caches them under `files/user/port-shader-cache` — no Wine or `d3dx9_37.dll` required.
+- **Automatic Vulkan 1.1+ DXVK fallback**: probes the physical device Vulkan API version at runtime,
+  using DXVK v3.1.1 (`libdxvk_d3d9.so`) on Vulkan 1.3+ devices and automatically falling back to
+  DXVK-native 1.9.2b (`libdxvk_d3d9_vk11.so`) on Vulkan 1.1/1.2 devices (verified on Adreno 710 /
+  iPlay 60 Mini Turbo).
+- **Bilingual EN/DE Android Launcher & Importer** (`LauncherActivity.java`, `GameImporter.java`):
+  import PC game folder or ZIP/ZIP64 archive, auto-extract bundled LGPL Wine NLS tables
+  (`c_1252.nls`, `sortdefault.nls`), auto-detect `BurnoutParadise.exe` and OEP `0x009AA04B` without
+  manual `port.env` setup, and clear JIT/shader caches with live size indicators.
+- Static AOT build path (`./build.sh <game folder>`) remains fully intact for maximum FPS.
+
 ## 0.1.0 — 2026-11-25
 First build-it-yourself release.
 - Static recompilation of `BurnoutParadise.exe` (Steam 1.1.0.0): 36,626 functions from `.text`,

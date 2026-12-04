@@ -29,3 +29,5 @@ __pycache__/
 *.pk8
 *.log
 .DS_Store
+
+jit/target/

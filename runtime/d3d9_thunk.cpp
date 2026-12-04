@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -1094,16 +1095,78 @@ typedef void (*SetDisplayMetricsFn)(uint32_t, uint32_t, uint32_t, uint32_t);
 Direct3DCreate9Fn g_create9;
 SetDisplayMetricsFn g_set_metrics;
 std::once_flag g_load_once;
+const char *g_loaded_dxvk_name = nullptr;
 thread_local char g_stop_text[160];
 
-void load_dxvk() {
-    if (!getenv("DXVK_WSI_DRIVER")) setenv("DXVK_WSI_DRIVER", "Android", 1);
-    const char *name = getenv("PORT_DXVK_D3D9") ? getenv("PORT_DXVK_D3D9") : "libdxvk_d3d9.so";
-    void *library = dlopen(name, RTLD_NOW | RTLD_GLOBAL);
-    if (!library) { LOGF("D3D9T cannot load %s: %s", name, dlerror()); return; }
-    g_create9 = (Direct3DCreate9Fn)dlsym(library, "Direct3DCreate9");
-    if (!g_create9) LOGF("D3D9T %s has no Direct3DCreate9: %s", name, dlerror());
-    else LOGF("D3D9T loaded %s", name);
+// Probe the highest Vulkan physical-device API version exposed by libvulkan.so
+// without adding a link-time dependency. Returns 0 on failure.
+static uint32_t probe_vulkan_device_api_version() {
+    void *vk = dlopen("libvulkan.so", RTLD_LAZY | RTLD_LOCAL);
+    if (!vk) vk = dlopen("libvulkan.so.1", RTLD_LAZY | RTLD_LOCAL);
+    if (!vk) return 0;
+    typedef void (*PFN_vkVoid)(void);
+    typedef PFN_vkVoid (*PFN_vkGetInstanceProcAddr)(void *, const char *);
+    auto get_proc = (PFN_vkGetInstanceProcAddr)dlsym(vk, "vkGetInstanceProcAddr");
+    if (!get_proc) { dlclose(vk); return 0; }
+
+    typedef int32_t (*PFN_vkCreateInstance)(const void *, const void *, void **);
+    typedef void (*PFN_vkDestroyInstance)(void *, const void *);
+    typedef int32_t (*PFN_vkEnumeratePhysicalDevices)(void *, uint32_t *, void **);
+    typedef void (*PFN_vkGetPhysicalDeviceProperties)(void *, void *);
+
+    auto create_inst = (PFN_vkCreateInstance)get_proc(nullptr, "vkCreateInstance");
+    if (!create_inst) { dlclose(vk); return 0; }
+
+    struct {
+        uint32_t sType; const void *pNext;
+        const char *pApplicationName; uint32_t applicationVersion;
+        const char *pEngineName; uint32_t engineVersion;
+        uint32_t apiVersion;
+    } app_info = { 0 /* VK_STRUCTURE_TYPE_APPLICATION_INFO */, nullptr, "BurnoutPort", 1, "BurnoutPort", 1, (1u << 22) | (1u << 12) };
+    struct {
+        uint32_t sType; const void *pNext; uint32_t flags;
+        const void *pApplicationInfo;
+        uint32_t enabledLayerCount; const char *const *ppEnabledLayerNames;
+        uint32_t enabledExtensionCount; const char *const *ppEnabledExtensionNames;
+    } ci = { 1 /* VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO */, nullptr, 0, &app_info, 0, nullptr, 0, nullptr };
+
+    void *inst = nullptr;
+    if (create_inst(&ci, nullptr, &inst) != 0 || !inst) { dlclose(vk); return 0; }
+
+    auto destroy_inst = (PFN_vkDestroyInstance)get_proc(inst, "vkDestroyInstance");
+    auto enum_devs = (PFN_vkEnumeratePhysicalDevices)get_proc(inst, "vkEnumeratePhysicalDevices");
+    auto get_props = (PFN_vkGetPhysicalDeviceProperties)get_proc(inst, "vkGetPhysicalDeviceProperties");
+
+    uint32_t best = 0;
+    if (enum_devs && get_props) {
+        uint32_t count = 0;
+        if (enum_devs(inst, &count, nullptr) == 0 && count > 0) {
+            if (count > 8) count = 8;
+            void *devs[8] = {};
+            if (enum_devs(inst, &count, devs) == 0) {
+                for (uint32_t i = 0; i < count; i++) {
+                    uint32_t props[256] = {};
+                    get_props(devs[i], props);
+                    // VkPhysicalDeviceProperties.apiVersion is the first uint32_t field.
+                    if (props[0] > best) best = props[0];
+                }
+            }
+        }
+    }
+    if (destroy_inst) destroy_inst(inst, nullptr);
+    dlclose(vk);
+    return best;
+}
+
+static bool load_dxvk_lib(const char *name) {
+    // Use RTLD_LOCAL so DXVK 3.1.1 and DXVK 1.9.2b symbols never collide if we fall back.
+    void *library = dlopen(name, RTLD_NOW | RTLD_LOCAL);
+    if (!library) { LOGF("D3D9T cannot load %s: %s", name, dlerror()); return false; }
+    auto fn = (Direct3DCreate9Fn)dlsym(library, "Direct3DCreate9");
+    if (!fn) { LOGF("D3D9T %s has no Direct3DCreate9: %s", name, dlerror()); dlclose(library); return false; }
+    g_create9 = fn;
+    g_loaded_dxvk_name = name;
+    LOGF("D3D9T loaded %s", name);
     // The display the game enumerates is the surface it will render to; DXVK's
     // Android WSI learns the size from the first window otherwise, which is
     // after the game has already asked for the mode list.
@@ -1111,6 +1174,37 @@ void load_dxvk() {
     if (g_set_metrics && g_window_width > 0 && g_window_height > 0)
         g_set_metrics((uint32_t)g_window_width, (uint32_t)g_window_height, (uint32_t)port_sim_hz, 1);
     else if (!g_set_metrics) LOGF("D3D9T %s exports no dxvk_android_wsi_set_display_metrics", name);
+    return true;
+}
+
+void load_dxvk() {
+    if (!getenv("DXVK_WSI_DRIVER")) setenv("DXVK_WSI_DRIVER", "Android", 1);
+    if (!getenv("DXVK_STATE_CACHE_PATH")) {
+        const char *user_root = getenv("PORT_USER_ROOT");
+        if (user_root && user_root[0]) {
+            std::string sc = std::string(user_root) + "/dxvk_cache";
+            mkdir(sc.c_str(), 0755);
+            setenv("DXVK_STATE_CACHE_PATH", sc.c_str(), 1);
+        } else {
+            setenv("DXVK_STATE_CACHE", "0", 1);
+        }
+    }
+    const char *override_name = getenv("PORT_DXVK_D3D9");
+    if (override_name && override_name[0]) {
+        load_dxvk_lib(override_name);
+        return;
+    }
+    uint32_t vk_api = probe_vulkan_device_api_version();
+    LOGF("D3D9T Vulkan physical device API version: %u.%u.%u (0x%08x)",
+         (vk_api >> 22) & 0x7fu, (vk_api >> 12) & 0x3ffu, vk_api & 0xfffu, vk_api);
+    const uint32_t kVk13 = (1u << 22) | (3u << 12);
+    if (vk_api != 0 && vk_api < kVk13) {
+        if (load_dxvk_lib("libdxvk_d3d9_vk11.so")) return;
+        load_dxvk_lib("libdxvk_d3d9.so");
+    } else {
+        if (load_dxvk_lib("libdxvk_d3d9.so")) return;
+        load_dxvk_lib("libdxvk_d3d9_vk11.so");
+    }
 }
 
 }  // namespace
@@ -1158,8 +1252,21 @@ extern "C" uint32_t d3d9t_direct3d_create9(uint32_t sdk_version) {
     if (!g_base) return 0;
     std::call_once(g_load_once, load_dxvk);
     if (!g_create9) return 0;
-    IDirect3D9 *d3d = g_create9(sdk_version);
-    LOGF("D3D9T Direct3DCreate9(%u) -> %p", (unsigned)sdk_version, (void *)d3d);
+    IDirect3D9 *d3d = nullptr;
+    try {
+        d3d = g_create9(sdk_version);
+    } catch (...) {
+        LOGF("D3D9T %s threw during Direct3DCreate9(%u)", g_loaded_dxvk_name ? g_loaded_dxvk_name : "?", (unsigned)sdk_version);
+        d3d = nullptr;
+    }
+    if (!d3d && g_loaded_dxvk_name && strcmp(g_loaded_dxvk_name, "libdxvk_d3d9.so") == 0) {
+        LOGF("D3D9T falling back to libdxvk_d3d9_vk11.so");
+        if (load_dxvk_lib("libdxvk_d3d9_vk11.so") && g_create9) {
+            try { d3d = g_create9(sdk_version); } catch (...) { d3d = nullptr; }
+        }
+    }
+    LOGF("D3D9T Direct3DCreate9(%u) -> %p (%s)", (unsigned)sdk_version, (void *)d3d,
+         g_loaded_dxvk_name ? g_loaded_dxvk_name : "?");
     return wrap_typed(d3d, IF_IDirect3D9);
 }
 
