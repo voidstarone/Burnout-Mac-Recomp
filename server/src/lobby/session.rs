@@ -312,7 +312,10 @@ impl<E: Entropy> LobbySession<E> {
         GdelRequest::parse(packet, &self.limits).map_err(|e| reject(&e))?;
         let account = self.logged_in.as_ref().ok_or_else(|| reject(&"not logged in"))?;
         self.leave_game(account.id);
-        Ok(vec![game_reply(GDEL, super::packet::Tag::ZERO)])
+        // The game counts itself out only when its own record names no game
+        // (`+who` without `G`); the reply alone leaves it waiting.
+        let out = WhoPush { user_id: account.id.get(), persona: account.name.as_str().to_owned(), game: None };
+        Ok(vec![game_reply(GDEL, super::packet::Tag::ZERO), out.to_packet()])
     }
 
     /// `gset KICK=<persona>`: the session host removes a player. The others
@@ -684,6 +687,8 @@ mod tests {
         assert!(update[0].body.windows(8).any(|w| w == b"COUNT=3\n"), "server seat and two players");
         let replies = bravo.respond(&game_command(GDEL, b"SET=0\nFORCE=1\n\0")).unwrap();
         assert_eq!((replies[0].command, replies[0].code), (GDEL, Tag::ZERO));
+        assert_eq!(replies[1].command, WHO, "the leaver's own record follows the reply");
+        assert!(!replies[1].body.windows(2).any(|w| w == b"G="), "and names no game");
         let update = alpha.pushes();
         assert!(update[0].body.windows(8).any(|w| w == b"COUNT=2\n"), "leaving is told too");
         let replies = bravo.respond(&game_command(GSEA, b"CANCEL=1\n\0")).unwrap();
