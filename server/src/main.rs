@@ -29,12 +29,14 @@ use paradise_server::lobby::packet::Tag;
 use paradise_server::lobby::packet::Packet;
 use paradise_server::lobby::redirector::{LobbyTarget, Redirector};
 use paradise_server::lobby::messages::BuddyTarget;
+use paradise_server::lobby::game_messages::ServerSeat;
 use paradise_server::lobby::session::{LobbyServices, LobbySession};
 use paradise_server::qos::net as qos_net;
 use paradise_server::qos::service::{QosPorts, QosService};
 use paradise_server::throttle::{LoginThrottle, SystemClock, ThrottlePolicy};
 use std::net::UdpSocket;
 use paradise_server::random::OsEntropy;
+use paradise_server::relay::{Relay, RelayLimits};
 use std::net::{IpAddr, Ipv4Addr, TcpListener};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -58,6 +60,10 @@ const QOS_HTTP_PORT: u16 = 17552;
 /// QoS UDP ports: latency probes, then the two firewall-test ports.
 const QOS_PROBE_PORT: u16 = 17553;
 const QOS_FIREWALL_PORTS: [u16; 2] = [17554, 17555];
+/// UDP port of the game-traffic relay (rule 5); the runtime sends there.
+const RELAY_PORT: u16 = 17560;
+/// User ID of the server's own participant in each game; above any account's.
+const SERVER_SEAT_USER_ID: u32 = 0x7fff_0000;
 /// Account file used when `--accounts` is not given.
 const DEFAULT_ACCOUNTS: &str = "accounts.txt";
 
@@ -299,11 +305,28 @@ fn run_serve(args: ServeArgs) -> std::io::Result<()> {
     ];
     let buddy_log = capture::CaptureLog::new(&args.captures, capture::Limits::default())?;
     let buddy_worker = capture::spawn_tcp(buddy_log, args.bind.into(), BUDDY_PORT)?;
+    let games = Arc::new(paradise_server::games::GameDirectory::default());
+    let relay = Arc::new(Relay::new(Arc::clone(&games), RelayLimits::default()));
+    let relay_socket = UdpSocket::bind((args.bind, RELAY_PORT))?;
+    println!("relay listening udp/{}:{RELAY_PORT}", args.bind);
+    let relay_console = Arc::clone(&console);
+    let relay_worker = paradise_server::relay::spawn(
+        relay_socket,
+        Arc::clone(&relay),
+        Arc::new(move |line: &str| {
+            let _guard = relay_console.lock().unwrap_or_else(|e| e.into_inner());
+            println!("[relay] {line}");
+        }),
+    );
     let services = LobbyServices {
         accounts,
         logins: Arc::new(LoginThrottle::new(ThrottlePolicy::default(), SystemClock)),
         buddy: BuddyTarget { address: args.bind, port: BUDDY_PORT },
         settings: Arc::new(paradise_server::settings::MemorySettings::default()),
+        games,
+        relay,
+        mailboxes: Arc::new(paradise_server::lobby::mailboxes::Mailboxes::default()),
+        server_seat: ServerSeat { user_id: SERVER_SEAT_USER_ID, address: args.bind },
     };
     let workers = [
         spawn_lobby_listener(
@@ -319,7 +342,7 @@ fn run_serve(args: ServeArgs) -> std::io::Result<()> {
             console,
         ),
     ];
-    for worker in workers.into_iter().chain(qos_workers).chain([buddy_worker]) {
+    for worker in workers.into_iter().chain(qos_workers).chain([buddy_worker, relay_worker]) {
         let _ = worker.join();
     }
     Ok(())

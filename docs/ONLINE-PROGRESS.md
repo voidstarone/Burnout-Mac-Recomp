@@ -51,37 +51,54 @@ Runtime fixes this needed: registry query/close on an invalid handle returns
 (the game's embedded IE browser, ATL `AtlAxWin80`) fails with NULL and the
 game backs out; `DestroyWindow` on a non-window returns FALSE/1400.
 
-## Next: Freeburn online play
+## Done: Freeburn online, one player (2026-12-07)
 
-The first unhandled command is **`gqwk`** (quick match, 116-byte body), sent
-when the player picks online play; the server rejects it and the connection
-closes. After that, expect the game-session commands and peer traffic.
+The game runs in GPS mode (`GPS=1`): the server owns games and takes part
+in each as a bot persona `@brobot<id>` (participant 0, `HOST`); the creating
+player is `GPSHOST`. Live-tested: create, enter Freeburn, stay online.
 
-Leads:
-- Lobby requests the game can send (cmd, reply callback): `gjoi`, `gqwk`,
-  `gsta` (no callback, game-session family near 0x00885500..0x00885900),
-  `onln` 0x881DE0, `snap` 0x87E0B0, `sviw` 0x87F360, `sdta` 0x87F7C0,
-  `cate` 0x87DB50, `rank` 0x8004D0, `ucre`/`ujoi`/`uadm`/`ulea` 0x8043C0
-  (user rooms), `fupd`/`fupr`/`fflu` 0x805230 (friends).
-- Server pushes are dispatched by the table at 0x00B16AA8 (tag, handler):
-  `+ses` 0x8849B0, `+mgm` 0x884400, `+msg` 0x884460, `+who` 0x885090,
-  `+rom` 0x884770, `+rpt` 0x884740, `+pop` 0x8844E0, `+usr` 0x884D50,
-  `+uss` 0x884F30, `+ust` 0x885010, `+usm` 0x884BE0, `+snp` 0x8849E0,
-  `+agm` 0x883ED0, `+gam` 0x8840B0, `+sst` 0x884AF0, `+bud` 0x884020,
-  `+mlg` 0x884430, `+koh` 0x8843A0, `+kik` 0x8843D0, `+ctl` 0x884050,
-  `+ils` 0x884220, `+oli` 0x884250, `+olu` 0x884280. A quick match most
-  likely ends in `+gam`/`+mgm`/`+ses` pushes: read those parsers first.
-- Game-specific commands on handler 0x006838C0: `gelo` (RACE, ROADRAGE,
-  BURNINGHOMERUN ratings), `evup`, `hchk`, `ocup`, `pent`, road rules
-  `rrlc`/`rrgt`/`rrup`.
-- Buddy server: news 8 points at 127.0.0.1:13505 (capture-only listener);
-  the game has not connected to it yet.
-- Rule 5: peer-to-peer game traffic must go through the server's relay;
-  plan the session addresses the server hands out accordingly.
-- Reconnect: after a rejected command the game reconnected and sent `rent`
-  before signing in again; the server refuses that (not logged in).
+| Client sends | Server answers | Notes |
+| --- | --- | --- |
+| `gqwk` (GS0..5, USERPARAMS, GPS=1) | `gqwk` code 0 + `+who G=` + `+mgm`, or code `nfnd` | error codes per request: table 0x00A5D8E0 |
+| `sele INGAME=1 MESGTYPES=GPY ASYNC=0` | echo | MESGTYPES is letters here, a number at sign-in |
+| `gpsc` (NAME, PASS, PARAMS, MIN/MAXSIZE, CUST/SYSFLAGS, PRIV, SEED, USERPARAMS) | `gpsc` code 0, `+who … G=<id>`, `+mgm` | game accepts `+mgm` only if IDENT equals `G` of its own `+who` (0x00882D63) |
+| `fupr PRES=1 JOIN=1` | code 0 | presence, not stored |
+| `hchk` | code 0, no `HASHn` | hashes' meaning unknown |
+| `rrlc`/`rrgt`/`rrup`, `gelo`, `evup`, `ocup`, `pent` | code 0, empty | Road Rules lists/records/uploads: nothing stored yet |
 
-Not finished: settings are lost when the server restarts; TLS 1.3 tunnel
+`+mgm` layout (parser 0x00885380): IDENT NAME HOST GPSHOST PARAMS ROOM
+CUSTFLAGS SYSFLAGS COUNT PRIV MINSIZE MAXSIZE NUMPART PARTSIZE0 SEED, then per
+participant OPIDn OPPOn ADDRn LADDRn OPPARTn OPPARAMn OPFLAGn. COUNT is not
+bounds-checked by the game (record holds 9): the server caps players at 8.
+
+Server pieces: `server/src/games.rs` (game directory), `lobby/game_messages.rs`,
+`lobby/mailboxes.rs` (pushes to other players' connections; the connection
+loop polls every 100 ms), `relay.rs`.
+
+## Relay (rule 5), built, not yet tested with two players
+
+- `+mgm` lists players only by virtual address 100.64.0.0/10 + user ID.
+- `pers` reply carries `RELAY=<32 hex>` (game ignores it); the runtime
+  (`runtime/port_relay.c`) reads it from the lobby stream.
+- Runtime: UDP `sendto` to 100.64/10 becomes
+  `PRY1 ticket[16] src_port dst_addr dst_port payload` to server UDP 17560;
+  datagrams from the relay (`PRY1 src_addr src_port payload`) are unwrapped
+  so the game sees the peer's virtual address. The game's peer socket is UDP
+  7673; with the relay on, a second copy on one machine binds a free port.
+- Server forwards only between players of the same game, to each player's
+  last source endpoint; unknown tickets, strangers, floods are dropped and
+  counted. Fuzz target `relay`.
+- Joins and leaves push a fresh `+mgm` to the other players.
+
+Next: a two-player test (second account, second `--user` folder); watch
+`[relay]` drop counts and whether peers connect (`PORT_TRACE_NET=1`). Then
+`+ses` (the `play` event, handler 0x008826E0) if races need it, `glea`.
+
+Debug aid: `PORT_WATCH_GAME=1` prints the lobby game manager's state
+(+0x27B8) once a `+mgm` arrived.
+
+Not finished: Road Rules and stats are answered but not stored (needs the
+plausibility checks of rule 15); settings are lost when the server restarts; TLS 1.3 tunnel
 (needed before any public server); `burnout.ratbum.com` is not pointed
 anywhere yet.
 

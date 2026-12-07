@@ -23,6 +23,8 @@ pub const USSV: Tag = Tag::new(b"ussv");
 pub const SLST: Tag = Tag::new(b"slst");
 pub const RENT: Tag = Tag::new(b"rent");
 pub const PING: Tag = Tag::new(b"~png");
+pub const FUPR: Tag = Tag::new(b"fupr");
+pub const HCHK: Tag = Tag::new(b"hchk");
 /// Pushed by the server, not a reply: a user's lobby record.
 pub const WHO: Tag = Tag::new(b"+who");
 
@@ -58,7 +60,7 @@ impl std::error::Error for MessageError {}
 
 /// Takes the fields of a request, checking that the code is zero and that
 /// every key is one of `allowed`.
-fn request_fields(packet: &Packet, allowed: &[&str], limits: &FieldLimits) -> Result<Fields, MessageError> {
+pub(crate) fn request_fields(packet: &Packet, allowed: &[&str], limits: &FieldLimits) -> Result<Fields, MessageError> {
     if packet.code != Tag::ZERO {
         return Err(MessageError::UnexpectedCode(packet.code));
     }
@@ -69,12 +71,12 @@ fn request_fields(packet: &Packet, allowed: &[&str], limits: &FieldLimits) -> Re
     Ok(fields)
 }
 
-fn required<'a>(fields: &'a Fields, key: &'static str) -> Result<&'a [u8], MessageError> {
+pub(crate) fn required<'a>(fields: &'a Fields, key: &'static str) -> Result<&'a [u8], MessageError> {
     fields.get(key).ok_or(MessageError::MissingField(key))
 }
 
 /// Printable ASCII only, for fields that are plain text.
-fn text(fields: &Fields, key: &'static str) -> Result<String, MessageError> {
+pub(crate) fn text(fields: &Fields, key: &'static str) -> Result<String, MessageError> {
     let value = required(fields, key)?;
     if value.iter().all(|&b| (0x20..0x7f).contains(&b)) {
         Ok(String::from_utf8(value.to_vec()).expect("ASCII"))
@@ -329,31 +331,41 @@ impl FgetReply {
 }
 
 /// `sele`: the client says which lobby updates it wants (games, rooms, users,
-/// messages, stats, ...). Every field is a decimal number; the meaning of
-/// most is not known yet, so they are kept by name.
+/// messages, stats, ...). The meaning of most fields is not known yet, so they
+/// are kept by name. Every field is a decimal number except `MESGTYPES`,
+/// which is a number at sign-in and a list of message-type letters (`GPY`)
+/// in the `sele` sent on entering a game, alongside `INGAME=1` and `ASYNC`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SeleRequest {
-    pub selections: Vec<(&'static str, u32)>,
+    /// Field name and its checked value, in the order of [`Self::FIELDS`].
+    pub selections: Vec<(&'static str, String)>,
 }
 
 impl SeleRequest {
-    const FIELDS: &'static [&'static str] =
-        &["MYGAME", "GAMES", "ROOMS", "USERS", "MESGS", "MESGTYPES", "STATS", "RANKS", "USERSETS"];
+    const FIELDS: &'static [&'static str] = &[
+        "INGAME", "MYGAME", "GAMES", "ROOMS", "USERS", "MESGS", "MESGTYPES", "STATS", "RANKS", "USERSETS", "ASYNC",
+    ];
+    /// Longest value: ten digits, or a short list of type letters.
+    const MAX_VALUE_LEN: usize = 10;
 
     pub fn parse(packet: &Packet, limits: &FieldLimits) -> Result<Self, MessageError> {
         let fields = request_fields(packet, Self::FIELDS, limits)?;
         let mut selections = Vec::new();
         for &key in Self::FIELDS {
-            if fields.get(key).is_some() {
-                let value = text(&fields, key)?.parse().map_err(|_| MessageError::BadField(key))?;
-                selections.push((key, value));
+            let Some(value) = fields.get(key) else { continue };
+            let number = value.iter().all(u8::is_ascii_digit) && String::from_utf8_lossy(value).parse::<u32>().is_ok();
+            let letters = key == "MESGTYPES" && value.iter().all(u8::is_ascii_uppercase);
+            if value.is_empty() || value.len() > Self::MAX_VALUE_LEN || !(number || letters) {
+                return Err(MessageError::BadField(key));
             }
+            selections.push((key, String::from_utf8(value.to_vec()).expect("ASCII")));
         }
         Ok(Self { selections })
     }
 
+    /// A numeric selection, if present.
     pub fn get(&self, key: &str) -> Option<u32> {
-        self.selections.iter().find(|(k, _)| *k == key).map(|&(_, v)| v)
+        self.selections.iter().find(|(k, _)| *k == key).and_then(|(_, v)| v.parse().ok())
     }
 }
 
@@ -370,7 +382,7 @@ impl SeleReply {
             .accepted
             .selections
             .iter()
-            .fold(Fields::new(), |fields, &(key, value)| fields.with(key, value.to_string()))
+            .fold(Fields::new(), |fields, (key, value)| fields.with(key, value.as_str()))
             .with("MORE", "0");
         Packet::new(SELE, Tag::ZERO, fields.encode())
     }
@@ -564,6 +576,9 @@ pub struct PersReply {
     pub persona: String,
     /// Random key for this connection's login (rule 7); never reused.
     pub lobby_key: [u8; 16],
+    /// This connection's relay ticket (`crate::relay`), as `RELAY`. The game
+    /// ignores the key; the port's runtime reads it from the lobby stream.
+    pub relay_ticket: [u8; 16],
 }
 
 impl std::fmt::Debug for PersReply {
@@ -575,7 +590,8 @@ impl std::fmt::Debug for PersReply {
 impl PersReply {
     pub fn to_packet(&self) -> Packet {
         let key: String = self.lobby_key.iter().map(|b| format!("{b:02x}")).collect();
-        let fields = Fields::new().with("PERS", self.persona.as_str()).with("LKEY", key);
+        let ticket: String = self.relay_ticket.iter().map(|b| format!("{b:02x}")).collect();
+        let fields = Fields::new().with("PERS", self.persona.as_str()).with("LKEY", key).with("RELAY", ticket);
         Packet::new(PERS, Tag::ZERO, fields.encode())
     }
 }
@@ -586,15 +602,24 @@ impl PersReply {
 /// the user ID there (`I`) is non-zero. The other keys it reads (F, P, S, X,
 /// G, AT, CL, LV, MD, R, US, HW, RP, LO, CI, ...) default when absent and are
 /// not sent: in particular no address (`A`, `LA`).
+///
+/// `G` is the game the user is in (record +0x1B4). The game manager accepts
+/// a `+mgm` only when its `IDENT` equals that value (0x00882D63), so the
+/// server pushes a fresh `+who` with `G` before each `+mgm`, and with no `G`
+/// once the user has left.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WhoPush {
     pub user_id: u32,
     pub persona: String,
+    pub game: Option<u32>,
 }
 
 impl WhoPush {
     pub fn to_packet(&self) -> Packet {
-        let fields = Fields::new().with("I", self.user_id.to_string()).with("N", self.persona.as_str());
+        let mut fields = Fields::new().with("I", self.user_id.to_string()).with("N", self.persona.as_str());
+        if let Some(game) = self.game {
+            fields = fields.with("G", game.to_string());
+        }
         Packet::new(WHO, Tag::ZERO, fields.encode())
     }
 }
@@ -689,6 +714,100 @@ impl SlstRequest {
             }
         }
         Ok(Self)
+    }
+}
+
+/// `fupr`: the player's presence for friends, sent on entering a game
+/// (`PRES=1 JOIN=1`: online, and friends may join). Both are flags. With no
+/// friends list kept yet it is only checked and acknowledged with code 0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FuprRequest {
+    pub present: bool,
+    pub joinable: bool,
+}
+
+impl FuprRequest {
+    const FIELDS: &'static [&'static str] = &["PRES", "JOIN"];
+
+    pub fn parse(packet: &Packet, limits: &FieldLimits) -> Result<Self, MessageError> {
+        let fields = request_fields(packet, Self::FIELDS, limits)?;
+        let flag = |key: &'static str| match fields.get(key) {
+            None | Some(b"0") => Ok(false),
+            Some(b"1") => Ok(true),
+            Some(_) => Err(MessageError::BadField(key)),
+        };
+        Ok(Self { present: flag("PRES")?, joinable: flag("JOIN")? })
+    }
+
+    pub fn reply(&self) -> Packet {
+        Packet::new(FUPR, Tag::ZERO, vec![0])
+    }
+}
+
+/// `hchk`: sent with no fields right after entering a game. The game's
+/// reply handler (0x006838C0, branch 0x0068398D) reads up to eight optional
+/// 4-byte values `HASH0`..`HASH7` and counts code 0 as success. What the
+/// hashes are checked against is not known yet, so none are sent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HchkRequest;
+
+impl HchkRequest {
+    pub fn parse(packet: &Packet, limits: &FieldLimits) -> Result<Self, MessageError> {
+        request_fields(packet, &[], limits)?;
+        Ok(Self)
+    }
+
+    pub fn reply(&self) -> Packet {
+        Packet::new(HCHK, Tag::ZERO, vec![0])
+    }
+}
+
+/// Stats requests the game's own handler (0x006838C0) answers: Road Rules
+/// leaderboards (`rrlc` list, `rrgt` get, `rrup` upload), ratings (`gelo`),
+/// and `evup`, `ocup`, `pent`. No stats are kept yet, so each gets code 0
+/// and an empty body, which the game reads as "no entries": `rrlc`/`rrgt`
+/// replies are token lists (strtok, 0x00683AA5) and empty yields none; the
+/// `gelo` ratings default to 0. Uploads are not stored: results need the
+/// checks of docs/ONLINE-SECURITY.md (rules 14-16) first.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StatsRequest {
+    pub command: Tag,
+}
+
+impl StatsRequest {
+    pub const COMMANDS: [Tag; 7] = [
+        Tag::new(b"rrlc"),
+        Tag::new(b"rrgt"),
+        Tag::new(b"rrup"),
+        Tag::new(b"gelo"),
+        Tag::new(b"evup"),
+        Tag::new(b"ocup"),
+        Tag::new(b"pent"),
+    ];
+    /// Fields seen per command; a command not listed has not been captured
+    /// yet and is accepted with any fields (still under the field limits).
+    const KNOWN_FIELDS: &'static [(Tag, &'static [&'static str])] = &[(Tag::new(b"rrlc"), &["SKEY", "NUM", "IDX", "SET"])];
+
+    pub fn parse(packet: &Packet, limits: &FieldLimits) -> Result<Self, MessageError> {
+        if !Self::COMMANDS.contains(&packet.command) {
+            return Err(MessageError::UnexpectedCode(packet.command));
+        }
+        match Self::KNOWN_FIELDS.iter().find(|(command, _)| *command == packet.command) {
+            Some((_, allowed)) => {
+                request_fields(packet, allowed, limits)?;
+            }
+            None => {
+                if packet.code != Tag::ZERO {
+                    return Err(MessageError::UnexpectedCode(packet.code));
+                }
+                Fields::parse(&packet.body, limits)?;
+            }
+        }
+        Ok(Self { command: packet.command })
+    }
+
+    pub fn reply(&self) -> Packet {
+        Packet::new(self.command, Tag::ZERO, vec![0])
     }
 }
 
@@ -918,6 +1037,18 @@ SKU=PC\nSLUS=07604772/US\nSDKVERS=6.4.0.0\nBUILDDATE=\"Feb  2 2009\"\n\0";
         assert_eq!(SeleRequest::parse(&text, &limits), Err(MessageError::BadField("GAMES")));
         let negative = Packet::new(SELE, Tag::ZERO, b"GAMES=-1\0".to_vec());
         assert_eq!(SeleRequest::parse(&negative, &limits), Err(MessageError::BadField("GAMES")));
+        let letters = Packet::new(SELE, Tag::ZERO, b"GAMES=GPY\0".to_vec());
+        assert_eq!(SeleRequest::parse(&letters, &limits), Err(MessageError::BadField("GAMES")), "letters only in MESGTYPES");
+    }
+
+    #[test]
+    fn sele_on_entering_a_game_is_accepted() {
+        let body = b"INGAME=1\nMESGS=1\nMESGTYPES=GPY\nUSERS=0\nGAMES=0\nMYGAME=0\nROOMS=0\nASYNC=0\nUSERSETS=0\nSTATS=0\n\0";
+        let request = SeleRequest::parse(&Packet::new(SELE, Tag::ZERO, body.to_vec()), &FieldLimits::default()).unwrap();
+        assert_eq!(request.get("INGAME"), Some(1));
+        let reply = SeleReply { accepted: request }.to_packet();
+        assert!(reply.body.starts_with(b"INGAME=1\nMYGAME=0\n"));
+        assert!(reply.body.windows(14).any(|w| w == b"MESGTYPES=GPY\n"));
     }
 
     /// A sign-up shaped like the captured one, with made-up values.
@@ -983,8 +1114,8 @@ SKU=PC\nSLUS=07604772/US\nSDKVERS=6.4.0.0\nBUILDDATE=\"Feb  2 2009\"\n\0";
         let body = b"PERS=rat\nLOGD=\"LD%3d1,7,2,23%0a\"\nMAC=$575ab1add0ee\nCDEV=\n\0";
         let request = PersRequest::parse(&Packet::new(PERS, Tag::ZERO, body.to_vec()), &FieldLimits::default()).unwrap();
         assert_eq!(request.persona, b"rat");
-        let reply = PersReply { persona: "rat".into(), lobby_key: [0xab; 16] }.to_packet();
-        assert_eq!(reply.body, b"PERS=rat\nLKEY=abababababababababababababababab\n\0");
+        let reply = PersReply { persona: "rat".into(), lobby_key: [0xab; 16], relay_ticket: [0x01; 16] }.to_packet();
+        assert_eq!(reply.body, b"PERS=rat\nLKEY=abababababababababababababababab\nRELAY=01010101010101010101010101010101\n\0");
     }
 
     #[test]
@@ -1009,11 +1140,22 @@ SKU=PC\nSLUS=07604772/US\nSDKVERS=6.4.0.0\nBUILDDATE=\"Feb  2 2009\"\n\0";
         assert_eq!(SlstReply::default().to_packet().body, b"COUNT=0\n\0");
         assert_eq!(PingReply::parse(&Packet::new(PING, Tag::ZERO, b"TIME=12\n\0".to_vec()), &limits), Ok(PingReply));
         assert!(PingReply::parse(&Packet::new(PING, Tag::ZERO, b"TIME=x\n\0".to_vec()), &limits).is_err());
+        let fupr = FuprRequest::parse(&Packet::new(FUPR, Tag::ZERO, b"PRES=1\nJOIN=1\n\0".to_vec()), &limits).unwrap();
+        assert!(fupr.present && fupr.joinable);
+        assert!(FuprRequest::parse(&Packet::new(FUPR, Tag::ZERO, b"PRES=2\n\0".to_vec()), &limits).is_err());
+        let rrlc = Packet::new(Tag::new(b"rrlc"), Tag::ZERO, b"SKEY=\nNUM=10\nIDX=0\nSET=0\n\0".to_vec());
+        let stats = StatsRequest::parse(&rrlc, &limits).unwrap();
+        assert_eq!((stats.reply().command, stats.reply().body), (Tag::new(b"rrlc"), vec![0]));
+        let odd = Packet::new(Tag::new(b"rrlc"), Tag::ZERO, b"SKEY=\nHACK=1\n\0".to_vec());
+        assert!(StatsRequest::parse(&odd, &limits).is_err());
+        assert!(StatsRequest::parse(&Packet::new(Tag::new(b"gelo"), Tag::ZERO, b"X=1\n\0".to_vec()), &limits).is_ok());
         let rent = RentRequest::parse(&Packet::new(RENT, Tag::ZERO, vec![0]), &limits).unwrap();
         assert_eq!((rent.reply().command, rent.reply().body), (RENT, vec![0]));
         let view = StatsView { id: "1".into(), description: "Best times".into(), name: "times".into() };
         assert_eq!(SlstReply { views: vec![view] }.to_packet().body, b"COUNT=1\nVIEW0=\"1,Best times,times\"\n\0");
-        let who = WhoPush { user_id: 7, persona: "rat".into() }.to_packet();
+        let who = WhoPush { user_id: 7, persona: "rat".into(), game: None }.to_packet();
+        let in_game = WhoPush { user_id: 7, persona: "rat".into(), game: Some(3) }.to_packet();
+        assert_eq!(in_game.body, b"I=7\nN=rat\nG=3\n\0");
         assert_eq!((who.command, who.code, who.body.as_slice()), (WHO, Tag::ZERO, &b"I=7\nN=rat\n\0"[..]));
         let fget = FgetRequest::parse(&Packet::new(FGET, Tag::ZERO, b"TAG=F\n\0".to_vec()), &FieldLimits::default()).unwrap();
         assert_eq!(FgetReply { tag: fget.tag }.to_packet().body, b"F=\n\0");

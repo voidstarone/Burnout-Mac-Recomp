@@ -144,4 +144,6 @@ Security therefore comes from what the **server** decides and checks.
 | Persistent account storage | done (file, Argon2id hashes and user IDs, mode 0600) |
 | Per-user settings (`usld`/`ussv`): form and size checked (10) | done, in memory only (lost on restart) |
 | Lobby keep-alive (`~png`), idle timeout, packets per minute (11) | done |
-| Relay, sessions, checks (5, 7, 13–20) | to do, built in with each server component |
+| Relay (5): virtual addresses, per-connection ticket, same-game only, rate limit, fuzzed | built (development transport, unencrypted); not yet tested with two players |
+| Game directory, join/leave updates between players | done (`server/src/games.rs`, `lobby/mailboxes.rs`) |
+| Sessions, result checks (7, 13–20) | to do, built in with each server component |

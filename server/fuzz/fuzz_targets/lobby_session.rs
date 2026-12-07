@@ -43,6 +43,13 @@ fuzz_target!(|data: &[u8]| {
             logins: Arc::new(LoginThrottle::new(ThrottlePolicy::default(), SystemClock)),
             buddy: BuddyTarget { address: std::net::Ipv4Addr::LOCALHOST, port: 13505 },
             settings: Arc::new(paradise_server::settings::MemorySettings::default()),
+            games: Arc::new(paradise_server::games::GameDirectory::default()),
+            mailboxes: Arc::new(paradise_server::lobby::mailboxes::Mailboxes::default()),
+            relay: Arc::new(paradise_server::relay::Relay::new(Default::default(), Default::default())),
+            server_seat: paradise_server::lobby::game_messages::ServerSeat {
+                user_id: 0x7fff_0000,
+                address: std::net::Ipv4Addr::LOCALHOST,
+            },
         },
         std::net::Ipv4Addr::LOCALHOST.into(),
     );

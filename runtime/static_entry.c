@@ -1874,8 +1874,61 @@ static void *online_watch_thread(void *arg) {
     }
     return NULL;
 }
+/* Host only, debugging: PORT_WATCH_GAME=1 follows the lobby's game manager
+ * (0x00882xxx..0x00883xxx) once the server has sent a game. Its current game
+ * record starts at +0x14 (IDENT; HOST at +0x3C), so it is found by the
+ * server's host persona "@brobot". Prints on change: +0x27B8 state, +0x278C
+ * (am host), +0x2790, +0x2794, +0x2A8 (participants of the session),
+ * +0x27D0..+0x27DD flag bytes; and, for the matchmaking object whose
+ * +0xD3C object points at the manager from its +0x8C, its state +0xD40. */
+static void *game_watch_thread(void *arg) {
+    (void)arg;
+    static const char pat[] = "@brobot";
+    uint32_t manager = 0, matchmaking = 0, last[12];
+    memset(last, 0xff, sizeof last);
+    for (;;) {
+        usleep(manager ? 20000 : 1000000);
+        if (!g_flat) continue;
+        if (!manager) {
+            for (uint32_t va = 0x01000000u; va < 0x60000000u - sizeof pat; ) {
+                uint8_t *p = memmem(g_flat + va, (size_t)(0x60000000u - va), pat, sizeof pat - 1);
+                if (!p) break;
+                uint32_t hit = (uint32_t)(p - g_flat), obj = hit - 0x3cu;
+                static uint32_t reported[16]; static unsigned nreported;
+                int seen = 0;
+                for (unsigned i = 0; i < nreported; i++) seen |= reported[i] == hit;
+                if (!seen && nreported < 16) {
+                    reported[nreported++] = hit;
+                    fprintf(stderr, "PORT_GAME '@brobot' at 0x%08X: obj+14=%u obj+27b8=%u\n", hit, qos_rd(obj + 0x14), qos_rd(obj + 0x27b8));
+                }
+                if (!(obj & 3u) && qos_rd(obj + 0x14) > 0 && qos_rd(obj + 0x14) < 0x10000u && qos_rd(obj + 0x27b8) < 16u) { manager = obj; break; }
+                va = hit + 1;
+            }
+            if (!manager) continue;
+            fprintf(stderr, "PORT_GAME manager at 0x%08X\n", manager);
+            for (uint32_t va = 0x00400000u; va < 0x60000000u - 0x100u && !matchmaking; va += 4) {
+                if (qos_rd(va + 0x8c) != manager) continue;
+                for (uint32_t m = 0x00400000u; m < 0x60000000u - 0xd60u; m += 4)
+                    if (qos_rd(m + 0xd3c) == va && qos_rd(m + 0xd40) < 32u) { matchmaking = m; break; }
+            }
+            fprintf(stderr, "PORT_GAME matchmaking at 0x%08X\n", matchmaking);
+        }
+        uint32_t now[12] = {
+            qos_rd(manager + 0x27b8), qos_rd(manager + 0x278c), qos_rd(manager + 0x2790), qos_rd(manager + 0x2794),
+            qos_rd(manager + 0x2a8), qos_rd(manager + 0x27d0), qos_rd(manager + 0x27d4), qos_rd(manager + 0x27d8),
+            qos_rd(manager + 0x27dc), qos_rd(manager + 0x14),
+            matchmaking ? qos_rd(matchmaking + 0xd40) : 0, matchmaking ? qos_rd(matchmaking + 0x8) : 0 };
+        if (memcmp(now, last, sizeof now)) {
+            fprintf(stderr, "PORT_GAME state=%u host=%u 2790=%u 2794=%X parts=%u flags=%08X %08X %08X %08X ident=%u | mm=%u mm8=%u\n",
+                    now[0], now[1], now[2], now[3], now[4], now[5], now[6], now[7], now[8], now[9], now[10], now[11]);
+            memcpy(last, now, sizeof now);
+        }
+    }
+    return NULL;
+}
 static void input_script_start(void) {
     if (getenv("PORT_WATCH_ONLINE")) { pthread_t t; pthread_create(&t, NULL, online_watch_thread, NULL); pthread_detach(t); }
+    if (getenv("PORT_WATCH_GAME")) { pthread_t t; pthread_create(&t, NULL, game_watch_thread, NULL); pthread_detach(t); }
     if (getenv("PORT_FIND_HEX")) { pthread_t t; pthread_create(&t, NULL, find_thread, NULL); pthread_detach(t); }
     if (getenv("PORT_WATCH_QOS")) { pthread_t t; pthread_create(&t, NULL, qos_watch_thread, NULL); pthread_detach(t); }
     const char *fifo = getenv("PORT_INPUT_FIFO");

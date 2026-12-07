@@ -1,0 +1,44 @@
+#ifndef BURNOUT_PORT_RELAY_H
+#define BURNOUT_PORT_RELAY_H
+/* Game traffic between players goes through the online server's relay
+ * (docs/ONLINE-SECURITY.md, rule 5; server side: server/src/relay.rs).
+ *
+ * The server lists every player to the others under a virtual address in
+ * 100.64.0.0/10. A UDP datagram the game sends to such an address is wrapped
+ * with this connection's relay ticket and sent to the relay instead; a
+ * datagram from the relay is unwrapped and handed to the game as if it came
+ * from the sending player's virtual address. The ticket arrives in the lobby
+ * server's `pers` reply (`RELAY=<32 hex digits>`), which the runtime sees in
+ * the lobby stream it carries.
+ *
+ * Active only while the development transport is allowed
+ * (port_online_plaintext_allowed); otherwise every call here is a no-op and
+ * the plain host socket call is made. */
+#include <stddef.h>
+#include <sys/socket.h>
+#include <sys/types.h>
+#include <netinet/in.h>
+#include <sys/uio.h>
+
+/* Whether this run sends game traffic through the relay (online with the
+ * development transport). True from start-up, before any ticket arrives. */
+int port_relay_enabled(void);
+
+/* Looks for the relay ticket in data received on stream socket `fd`. */
+void port_relay_observe_stream(int fd, const void *data, size_t length);
+
+/* Whether `to` is a player's virtual address (100.64.0.0/10). */
+int port_relay_is_virtual(const struct sockaddr_in *to);
+
+/* Sends `length` bytes to virtual address `to` through the relay, from
+ * datagram socket `fd`. Returns `length` or -1 with errno set (ENETUNREACH
+ * while no ticket is known). */
+ssize_t port_relay_sendto(int fd, const void *data, size_t length, int flags, const struct sockaddr_in *to);
+
+/* recvmsg() for the game's sockets: on a datagram socket a datagram from the
+ * relay is unwrapped (payload into msg_iov, its sender into msg_name); on a
+ * stream socket the data is passed to port_relay_observe_stream. Same result
+ * convention as recvmsg. */
+ssize_t port_relay_recvmsg(int fd, struct msghdr *msg, int flags);
+
+#endif

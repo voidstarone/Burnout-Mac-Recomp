@@ -24,6 +24,7 @@
 #include "guest_sync_objects.h"
 #include "orig_bridges.h"
 #include "port_online.h"
+#include "port_relay.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -184,7 +185,15 @@ static int ws_bind(const uint32_t *a, uint32_t *r) {        /* (s, name, namelen
     if (fd < 0) FAIL(WSAENOTSOCK_);
     int e = addr_in(GA(1), GA(2), &sa);
     if (e) FAIL((uint32_t)e);
-    if (bind(fd, (struct sockaddr *)&sa, sizeof sa)) FAIL(map_errno(errno));
+    if (bind(fd, (struct sockaddr *)&sa, sizeof sa)) {
+        int err = errno;
+        /* With the relay, other players reach this socket through the server,
+         * so its host port does not matter: a second copy of the game on the
+         * same machine gets a free port instead of failing (local testing). */
+        struct sockaddr_in any = sa; any.sin_port = 0;
+        if (!(err == EADDRINUSE && port_relay_enabled() && !bind(fd, (struct sockaddr *)&any, sizeof any))) FAIL(map_errno(err));
+        if (trace()) fprintf(stderr, "PORT_NET bind(0x%X): port %u in use, relay active: bound a free port\n", GA(0), ntohs(sa.sin_port));
+    }
     if (trace()) fprintf(stderr, "PORT_NET bind(0x%X, %s:%u)\n", GA(0), inet_ntoa(sa.sin_addr), ntohs(sa.sin_port));
     *r = 0;
     return GM_OK;
@@ -253,8 +262,11 @@ static int ws_recv(const uint32_t *a, uint32_t *r) {
     int fd = fd_of(GA(0)), flags;
     if (fd < 0) FAIL(WSAENOTSOCK_);
     if (io_flags(GA(3), &flags)) FAIL(WSAEOPNOTSUPP_);
+    struct iovec iov = { G(GA(1)), GA(2) };
+    struct msghdr msg; memset(&msg, 0, sizeof msg);
+    msg.msg_iov = &iov; msg.msg_iovlen = 1;
     int held = st_machine_release();
-    ssize_t n = recv(fd, G(GA(1)), GA(2), flags); int err = errno;
+    ssize_t n = port_relay_recvmsg(fd, &msg, flags); int err = errno;
     st_machine_reacquire(held);
     if (n < 0) FAIL(map_errno(err));
     *r = (uint32_t)n;
@@ -270,7 +282,9 @@ static int ws_sendto(const uint32_t *a, uint32_t *r) {      /* (s, buf, len, fla
         if (e) FAIL((uint32_t)e);
         if (trace()) fprintf(stderr, "PORT_NET sendto(0x%X, %u bytes, %s:%u)%s\n", GA(0), GA(2), inet_ntoa(sa.sin_addr), ntohs(sa.sin_port), unreachable(&sa) ? " -> no route (PORT_OFFLINE)" : "");
         if (unreachable(&sa)) FAIL(WSAENETUNREACH_);
-        n = sendto(fd, G(GA(1)), GA(2), flags, (struct sockaddr *)&sa, sizeof sa); err = errno;
+        if (port_relay_is_virtual(&sa)) n = port_relay_sendto(fd, G(GA(1)), GA(2), flags, &sa);   /* another player: via the relay */
+        else n = sendto(fd, G(GA(1)), GA(2), flags, (struct sockaddr *)&sa, sizeof sa);
+        err = errno;
     } else { n = send(fd, G(GA(1)), GA(2), flags); err = errno; }
     if (n < 0) FAIL(map_errno(err));
     *r = (uint32_t)n;
@@ -282,8 +296,11 @@ static int ws_recvfrom(const uint32_t *a, uint32_t *r) {    /* (s, buf, len, fla
     if (io_flags(GA(3), &flags)) FAIL(WSAEOPNOTSUPP_);
     struct sockaddr_in sa; socklen_t len = sizeof sa;
     memset(&sa, 0, sizeof sa);
+    struct iovec iov = { G(GA(1)), GA(2) };
+    struct msghdr msg; memset(&msg, 0, sizeof msg);
+    msg.msg_iov = &iov; msg.msg_iovlen = 1; msg.msg_name = &sa; msg.msg_namelen = len;
     int held = st_machine_release();
-    ssize_t n = recvfrom(fd, G(GA(1)), GA(2), flags, (struct sockaddr *)&sa, &len); int err = errno;
+    ssize_t n = port_relay_recvmsg(fd, &msg, flags); int err = errno;
     st_machine_reacquire(held);
     if (n < 0) FAIL(map_errno(err));
     if (trace()) fprintf(stderr, "PORT_NET recvfrom(0x%X) -> %zd bytes from %s:%u\n", GA(0), n, inet_ntoa(sa.sin_addr), ntohs(sa.sin_port));
@@ -346,7 +363,7 @@ static void *completion_thread(void *unused) {
             struct sockaddr_in sa; memset(&sa, 0, sizeof sa);
             struct msghdr msg; memset(&msg, 0, sizeof msg);
             msg.msg_iov = iov; msg.msg_iovlen = p->nbufs; msg.msg_name = &sa; msg.msg_namelen = sizeof sa;
-            ssize_t n = recvmsg(p->fd, &msg, MSG_DONTWAIT);
+            ssize_t n = port_relay_recvmsg(p->fd, &msg, MSG_DONTWAIT);
             if (n < 0 && (errno == EAGAIN || errno == EINTR)) continue;
             if (trace()) fprintf(stderr, "PORT_NET WSARecv(0x%X) completed later -> %zd bytes from %s:%u\n", p->sock, n, inet_ntoa(sa.sin_addr), ntohs(sa.sin_port));
             if (n < 0) complete(p, 0xC0000000u | map_errno(errno), 0, NULL);
@@ -392,7 +409,7 @@ static int wsa_recv_common(const uint32_t *a, uint32_t *r, uint32_t from, uint32
     if (overlapped) {
         uint32_t event; memcpy(&event, G(overlapped + 16), 4);
         if (event) { uint32_t ignored; gso_reset_event(g_mem, g_teb, event, &ignored); }   /* the system resets it when the operation starts */
-        n = recvmsg(fd, &msg, flags | MSG_DONTWAIT); err = errno;
+        n = port_relay_recvmsg(fd, &msg, flags | MSG_DONTWAIT); err = errno;
         if (n < 0 && err == EAGAIN) {
             completion_start();
             pthread_mutex_lock(&g_pending_lock);
@@ -417,7 +434,7 @@ static int wsa_recv_common(const uint32_t *a, uint32_t *r, uint32_t from, uint32
         }
     } else {
         int held = st_machine_release();
-        n = recvmsg(fd, &msg, flags); err = errno;
+        n = port_relay_recvmsg(fd, &msg, flags); err = errno;
         st_machine_reacquire(held);
     }
     if (n < 0) FAIL(map_errno(err));

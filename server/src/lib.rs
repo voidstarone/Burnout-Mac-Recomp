@@ -7,10 +7,12 @@
 pub mod accounts;
 pub mod capture;
 pub mod clock;
+pub mod games;
 pub mod hexdump;
 pub mod limits;
 pub mod lobby;
 pub mod qos;
 pub mod random;
+pub mod relay;
 pub mod settings;
 pub mod throttle;

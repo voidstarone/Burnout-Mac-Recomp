@@ -22,6 +22,12 @@ pub trait Responder {
     fn keepalive(&self) -> Option<Packet> {
         None
     }
+
+    /// Packets other connections queued for this one (pushes such as `+mgm`),
+    /// sent between the client's packets. Polled every `push_poll`.
+    fn pushes(&mut self) -> Vec<Packet> {
+        Vec::new()
+    }
 }
 
 /// Why a responder refused a packet. Logged as a security event, so it
@@ -57,6 +63,8 @@ pub struct ConnectionLimits {
     /// How long the client is quiet before the keep-alive goes out; shorter
     /// than `idle_timeout` so the reply arrives in time.
     pub keepalive_interval: Duration,
+    /// How often queued pushes are looked for while the client is quiet.
+    pub push_poll: Duration,
 }
 
 impl Default for ConnectionLimits {
@@ -67,6 +75,7 @@ impl Default for ConnectionLimits {
             packet_window: Duration::from_secs(60),
             idle_timeout: Duration::from_secs(60),
             keepalive_interval: Duration::from_secs(20),
+            push_poll: Duration::from_millis(100),
         }
     }
 }
@@ -103,8 +112,8 @@ fn is_timeout(error: &io::Error) -> bool {
 }
 
 /// Runs one connection until it ends. `stream` must already have its read
-/// timeout set to `limits.keepalive_interval` (see [`serve_tcp`]). `observe`
-/// sees every packet in and out, for logging.
+/// timeout set to `limits.push_poll` (see [`serve_tcp`]). `observe` sees
+/// every packet in and out, for logging.
 pub fn serve<S: Read + Write>(
     stream: &mut S,
     responder: &mut dyn Responder,
@@ -116,11 +125,20 @@ pub fn serve<S: Read + Write>(
     let mut packets = 0u32;
     let mut window_start = Instant::now();
     let mut last_heard = Instant::now();
+    let mut quiet_since = Instant::now();
     let send = |stream: &mut S, observe: &mut dyn FnMut(Direction, &Packet), packet: &Packet| {
         observe(Direction::Out, packet);
         stream.write_all(&packet.encode().expect("server packets are small"))
     };
     loop {
+        // Pushes go out only between packets, never inside one being read.
+        if decoder.is_idle() {
+            for push in responder.pushes() {
+                if let Err(e) = send(stream, observe, &push) {
+                    return Closed::Io(e);
+                }
+            }
+        }
         let wanted = decoder.wanted().min(buffer.len());
         let read = match stream.read(&mut buffer[..wanted]) {
             Ok(0) if decoder.is_idle() => return Closed::ByPeer,
@@ -128,16 +146,21 @@ pub fn serve<S: Read + Write>(
             Ok(n) => n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) if is_timeout(&e) && last_heard.elapsed() < limits.idle_timeout => {
-                if let Some(keepalive) = responder.keepalive().filter(|_| decoder.is_idle()) {
-                    if let Err(e) = send(stream, observe, &keepalive) {
-                        return Closed::Io(e);
+                if quiet_since.elapsed() >= limits.keepalive_interval {
+                    quiet_since = Instant::now();
+                    if let Some(keepalive) = responder.keepalive().filter(|_| decoder.is_idle()) {
+                        if let Err(e) = send(stream, observe, &keepalive) {
+                            return Closed::Io(e);
+                        }
                     }
                 }
                 continue;
             }
+            Err(e) if is_timeout(&e) => return Closed::Io(io::ErrorKind::TimedOut.into()),
             Err(e) => return Closed::Io(e),
         };
         last_heard = Instant::now();
+        quiet_since = last_heard;
         let taken = decoder.push(&buffer[..read]);
         debug_assert_eq!(taken, read, "read only what the decoder wants");
         let packet = match decoder.next_packet() {
@@ -173,7 +196,7 @@ pub fn serve_tcp(
     limits: &ConnectionLimits,
     observe: &mut dyn FnMut(Direction, &Packet),
 ) -> Closed {
-    if let Err(e) = stream.set_read_timeout(Some(limits.keepalive_interval.min(limits.idle_timeout))) {
+    if let Err(e) = stream.set_read_timeout(Some(limits.push_poll.min(limits.keepalive_interval).max(Duration::from_millis(1)))) {
         return Closed::Io(e);
     }
     if let Err(e) = stream.set_write_timeout(Some(limits.idle_timeout)) {
@@ -254,7 +277,8 @@ mod tests {
     #[test]
     fn quiet_client_gets_keepalive_between_packets_only() {
         // Timeouts before the first packet, in the middle of the second, and after it.
-        let (closed, output) = run_with_timeouts(&[PING, PING].concat(), vec![0, 18, 26], ConnectionLimits::default());
+        let limits = ConnectionLimits { keepalive_interval: Duration::ZERO, ..ConnectionLimits::default() };
+        let (closed, output) = run_with_timeouts(&[PING, PING].concat(), vec![0, 18, 26], limits);
         assert!(matches!(closed, Closed::ByPeer));
         assert_eq!(output, [KALE, PING, PING, KALE].concat());
     }
@@ -268,6 +292,34 @@ mod tests {
     }
 
     const PING: &[u8] = b"ping\0\0\0\0\0\0\0\x0dx";
+
+    #[test]
+    fn keepalive_waits_for_the_interval() {
+        let (_, output) = run_with_timeouts(PING, vec![0, 0, 0], ConnectionLimits::default());
+        assert_eq!(output, PING, "polls shorter than the interval send nothing");
+    }
+
+    /// Echoes like [`Echo`] and has one push queued.
+    struct Pusher(Vec<Packet>);
+
+    impl Responder for Pusher {
+        fn respond(&mut self, packet: &Packet) -> Result<Vec<Packet>, Rejection> {
+            Echo.respond(packet)
+        }
+
+        fn pushes(&mut self) -> Vec<Packet> {
+            std::mem::take(&mut self.0)
+        }
+    }
+
+    #[test]
+    fn queued_pushes_go_out_between_packets() {
+        let push = Packet::new(Tag::new(b"+mgm"), Tag::ZERO, vec![0]);
+        let mut stream = Script { input: Cursor::new(PING.to_vec()), output: Vec::new(), timeouts_at: vec![5] };
+        let mut responder = Pusher(vec![push.clone()]);
+        serve(&mut stream, &mut responder, &ConnectionLimits::default(), &mut |_, _| {});
+        assert_eq!(stream.output, [push.encode().unwrap().as_slice(), PING].concat());
+    }
 
     #[test]
     fn replies_to_each_packet_then_sees_peer_close() {

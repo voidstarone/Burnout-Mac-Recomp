@@ -19,9 +19,13 @@ use crate::throttle::LoginThrottle;
 use std::net::IpAddr;
 use std::sync::Arc;
 use super::fields::FieldLimits;
+use super::game_messages::{codes, game_reply, GamePush, GpscRequest, GqwkRequest, ServerSeat, GPSC, GQWK};
+use super::mailboxes::{Mailbox, Mailboxes};
+use crate::games::{GameDirectory, GameError, GameView, Player};
+use crate::relay::{virtual_address, Relay, Ticket};
 use super::messages::{
     AcctReply, AcctRequest, AddrRequest, AuthReply, AuthRequest, AUTH, PersReply, PersRequest, PERS, FgetReply, FgetRequest, FGET, NewsItemReply, BuddyTarget, ClientConfigReply, NewsRequest, SeleReply, SeleRequest, SkeyReply, SkeyRequest,
-    keepalive_ping, PingReply, RentRequest, SlstReply, PING, SlstRequest, RENT, UsldReply, UsldRequest, SLST, UserSettings, UssvRequest, WhoPush, ussv_reply, USLD, USSV, ACCT, ADDR, NEWS, SELE, SERVER_SKEY_LEN, SKEY,
+    keepalive_ping, FuprRequest, FUPR, HchkRequest, HCHK, StatsRequest, PingReply, RentRequest, SlstReply, PING, SlstRequest, RENT, UsldReply, UsldRequest, SLST, UserSettings, UssvRequest, WhoPush, ussv_reply, USLD, USSV, ACCT, ADDR, NEWS, SELE, SERVER_SKEY_LEN, SKEY,
 };
 use super::packet::Packet;
 use crate::random::Entropy;
@@ -48,6 +52,11 @@ pub struct LobbyServices {
     /// Sent in news item 8.
     pub buddy: BuddyTarget,
     pub settings: Arc<dyn UserSettingsStore>,
+    pub games: Arc<GameDirectory>,
+    pub mailboxes: Arc<Mailboxes>,
+    pub relay: Arc<Relay>,
+    /// The server's own participant in every game.
+    pub server_seat: ServerSeat,
 }
 
 /// Responder for one lobby connection.
@@ -65,6 +74,10 @@ pub struct LobbySession<E: Entropy> {
     logged_in: Option<VerifiedAccount>,
     /// The persona picked with `pers`.
     persona: Option<String>,
+    /// Where other sessions post pushes for this player; opened with `pers`.
+    mailbox: Option<Mailbox>,
+    /// This connection's relay ticket; revoked when the connection ends.
+    relay_ticket: Option<Ticket>,
 }
 
 impl<E: Entropy> LobbySession<E> {
@@ -80,6 +93,8 @@ impl<E: Entropy> LobbySession<E> {
             auth_attempts: 0,
             logged_in: None,
             persona: None,
+            mailbox: None,
+            relay_ticket: None,
         }
     }
 
@@ -107,10 +122,15 @@ impl<E: Entropy> LobbySession<E> {
         }
         let mut lobby_key = [0u8; 16];
         self.entropy.fill(&mut lobby_key).map_err(|e| reject(&e))?;
+        let mut relay_ticket = [0u8; 16];
+        self.entropy.fill(&mut relay_ticket).map_err(|e| reject(&e))?;
         let persona = account.name.as_str().to_owned();
-        let who = WhoPush { user_id: account.id.get(), persona: persona.clone() };
+        let who = WhoPush { user_id: account.id.get(), persona: persona.clone(), game: None };
         self.persona = Some(persona.clone());
-        Ok(vec![PersReply { persona, lobby_key }.to_packet(), who.to_packet()])
+        self.mailbox = Some(self.services.mailboxes.open(account.id));
+        self.services.relay.issue(Ticket(relay_ticket), account.id);
+        self.relay_ticket = Some(Ticket(relay_ticket));
+        Ok(vec![PersReply { persona, lobby_key, relay_ticket }.to_packet(), who.to_packet()])
     }
 
     fn log_in(&mut self, packet: &Packet) -> Result<Vec<Packet>, Rejection> {
@@ -176,6 +196,85 @@ impl<E: Entropy> LobbySession<E> {
         Ok(vec![reply.to_packet()])
     }
 
+    /// The logged-in user with a persona, as a game participant.
+    fn as_player(&self, params: Vec<u8>, flags: u32) -> Option<Player> {
+        let account = self.logged_in.as_ref()?;
+        let persona = self.persona.clone()?;
+        // Other players see only the virtual address; their traffic goes
+        // through the relay (rule 5).
+        let address = virtual_address(account.id);
+        Some(Player {
+            user_id: account.id,
+            persona,
+            address,
+            local_address: address,
+            params,
+            flags,
+        })
+    }
+
+    /// Answers a game request: the reply, then on success the game record.
+    fn game_outcome(&self, command: super::packet::Tag, outcome: Result<crate::games::GameView, GameError>) -> Vec<Packet> {
+        match outcome {
+            Ok(game) => {
+                let me = self.logged_in.as_ref().expect("a player is logged in");
+                let who = WhoPush { user_id: me.id.get(), persona: me.name.as_str().to_owned(), game: Some(game.id.get()) };
+                self.tell_others(&game, me.id);
+                vec![
+                    game_reply(command, super::packet::Tag::ZERO),
+                    who.to_packet(),
+                    GamePush { game: &game, server: &self.services.server_seat }.to_packet(),
+                ]
+            }
+            Err(error) => {
+                let code = match error {
+                    GameError::NotFound => codes::NOT_FOUND,
+                    GameError::AlreadyInGame => codes::IN_GAME,
+                    GameError::BadSettings => codes::INVALID,
+                };
+                vec![game_reply(command, code)]
+            }
+        }
+    }
+
+    /// Sends the game as it is now to every player in it except `me`.
+    fn tell_others(&self, game: &GameView, me: crate::accounts::UserId) {
+        let push = GamePush { game, server: &self.services.server_seat }.to_packet();
+        for player in game.players.iter().filter(|p| p.user_id != me) {
+            if !self.services.mailboxes.post(player.user_id, push.clone()) {
+                eprintln!("game {}: update for user {} not delivered", game.id, player.user_id);
+            }
+        }
+    }
+
+    /// Takes `user` out of their game, telling the players who stay.
+    fn leave_game(&self, user: crate::accounts::UserId) {
+        if let Some(game) = self.services.games.leave(user) {
+            self.tell_others(&game, user);
+        }
+    }
+
+    /// `gqwk`: join an open game, or `nfnd` so the game creates one.
+    fn quick_match(&self, packet: &Packet) -> Result<Vec<Packet>, Rejection> {
+        let reject = |reason: &dyn std::fmt::Display| Rejection::new(packet.command, reason);
+        let request = GqwkRequest::parse(packet, &self.limits).map_err(|e| reject(&e))?;
+        let player = self.as_player(request.user_params, request.user_flags).ok_or_else(|| reject(&"no persona picked"))?;
+        if request.force_leave {
+            self.leave_game(player.user_id);
+        }
+        Ok(self.game_outcome(GQWK, self.services.games.quick_join(player)))
+    }
+
+    /// `gpsc`: create a game with this player as its session host.
+    fn create_game(&self, packet: &Packet) -> Result<Vec<Packet>, Rejection> {
+        let reject = |reason: &dyn std::fmt::Display| Rejection::new(packet.command, reason);
+        let request = GpscRequest::parse(packet, &self.limits).map_err(|e| reject(&e))?;
+        let player = self.as_player(request.user_params, request.user_flags).ok_or_else(|| reject(&"no persona picked"))?;
+        // FORCE_LEAVE=1 is always sent: leave a previous game first.
+        self.leave_game(player.user_id);
+        Ok(self.game_outcome(GPSC, self.services.games.create(player, request.settings)))
+    }
+
     /// `usld`: the logged-in user's settings, empty if never saved.
     fn load_settings(&self, packet: &Packet) -> Result<Vec<Packet>, Rejection> {
         let reject = |reason: &dyn std::fmt::Display| Rejection::new(packet.command, reason);
@@ -218,6 +317,8 @@ impl<E: Entropy> Responder for LobbySession<E> {
         let reject = |reason: &dyn std::fmt::Display| Rejection::new(packet.command, reason);
         match packet.command {
             ADDR => {
+                // The reported address is checked but not used: players
+                // see each other's virtual addresses only (rule 5).
                 AddrRequest::parse(packet, &self.limits).map_err(|e| reject(&e))?;
                 Self::once(&mut self.handshake.addr, packet)?;
                 Ok(Vec::new())
@@ -265,10 +366,26 @@ impl<E: Entropy> Responder for LobbySession<E> {
                 PingReply::parse(packet, &self.limits).map_err(|e| reject(&e))?;
                 Ok(Vec::new())
             }
+            FUPR if self.persona.is_none() => Err(reject(&"no persona picked")),
+            FUPR => Ok(vec![FuprRequest::parse(packet, &self.limits).map_err(|e| reject(&e))?.reply()]),
+            HCHK if self.logged_in.is_none() => Err(reject(&"not logged in")),
+            HCHK => Ok(vec![HchkRequest::parse(packet, &self.limits).map_err(|e| reject(&e))?.reply()]),
+            command if StatsRequest::COMMANDS.contains(&command) => {
+                if self.logged_in.is_none() {
+                    return Err(reject(&"not logged in"));
+                }
+                Ok(vec![StatsRequest::parse(packet, &self.limits).map_err(|e| reject(&e))?.reply()])
+            }
+            GQWK => self.quick_match(packet),
+            GPSC => self.create_game(packet),
             USLD => self.load_settings(packet),
             USSV => self.save_settings(packet),
             _ => Err(reject(&"unknown command")),
         }
+    }
+
+    fn pushes(&mut self) -> Vec<Packet> {
+        self.mailbox.as_ref().map(Mailbox::take).unwrap_or_default()
     }
 
     /// `~png` once the handshake is done; the game answers it.
@@ -277,22 +394,43 @@ impl<E: Entropy> Responder for LobbySession<E> {
     }
 }
 
+impl<E: Entropy> Drop for LobbySession<E> {
+    /// A player whose connection ends leaves their game.
+    fn drop(&mut self) {
+        if let Some(account) = &self.logged_in {
+            self.leave_game(account.id);
+        }
+        if let Some(mailbox) = &self.mailbox {
+            self.services.mailboxes.close(mailbox);
+        }
+        if let Some(ticket) = self.relay_ticket {
+            self.services.relay.revoke(ticket);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::lobby::packet::Tag;
     use crate::accounts::MemoryAccounts;
-    use crate::lobby::messages::ACCT;
+    use crate::lobby::messages::{ACCT, WHO};
+    use crate::lobby::game_messages::MGM;
     use crate::throttle::{SystemClock, ThrottlePolicy};
     use crate::random::FixedEntropy;
 
     fn services(accounts: Arc<dyn AccountStore>) -> LobbyServices {
+        let games = Arc::new(GameDirectory::default());
         let logins = LoginThrottle::new(ThrottlePolicy::default(), SystemClock);
         LobbyServices {
             accounts,
             logins: Arc::new(logins),
             buddy: BuddyTarget { address: std::net::Ipv4Addr::LOCALHOST, port: 13505 },
             settings: Arc::new(crate::settings::MemorySettings::default()),
+            relay: Arc::new(Relay::new(games.clone(), Default::default())),
+            games,
+            mailboxes: Arc::new(Mailboxes::default()),
+            server_seat: ServerSeat { user_id: 0x7fff_0000, address: std::net::Ipv4Addr::LOCALHOST },
         }
     }
 
@@ -343,13 +481,53 @@ mod tests {
         let pers = |name: &str| Packet::new(PERS, Tag::ZERO, format!("PERS={name}\nMAC=$00\nCDEV=\n\0").into_bytes());
         let reply = session.respond(&pers("racer")).unwrap();
         assert!(reply[0].body.starts_with(b"PERS=Racer\nLKEY="));
-        assert_eq!(reply[1], WhoPush { user_id: 1, persona: "Racer".into() }.to_packet(), "own +who after pers");
+        assert_eq!(reply[1], WhoPush { user_id: 1, persona: "Racer".into(), game: None }.to_packet(), "own +who after pers");
         let usld = Packet::new(USLD, Tag::ZERO, vec![0]);
         assert_eq!(session.respond(&usld).unwrap()[0].body, [0]);
         session.respond(&Packet::new(USSV, Tag::ZERO, b"TELE_NABL=1\n\0".to_vec())).unwrap();
         assert_eq!(session.respond(&usld).unwrap()[0].body, b"TELE_NABL=1\n\0");
         assert_eq!(session.persona(), Some("Racer"));
         assert!(session.respond(&pers("Racer")).is_err(), "persona picked twice");
+    }
+
+    /// A session logged in as `name` with its persona picked.
+    fn playing(shared: &LobbyServices, name: &str) -> LobbySession<FixedEntropy> {
+        let mut session = handshaken_with(shared.clone());
+        session.respond(&auth(name, b"hunter2")).unwrap();
+        session.respond(&Packet::new(PERS, Tag::ZERO, format!("PERS={name}\n\0").into_bytes())).unwrap();
+        session
+    }
+
+    fn game_command(command: Tag, body: &[u8]) -> Packet {
+        Packet::new(command, Tag::ZERO, body.to_vec())
+    }
+
+    const GPSC_BODY: &[u8] = b"NAME=a\nPASS=\nPARAMS=,,,d800b87\nMINSIZE=2\nMAXSIZE=9\nCUSTFLAGS=1\nSYSFLAGS=64\nPRIV=0\nSEED=0\nFORCE_LEAVE=1\nUSERPARAMS=P\nUSERFLAGS=0\n\0";
+    const GQWK_BODY: &[u8] = b"GS0=0\nFORCE_LEAVE=1\nUSERPARAMS=P\nUSERFLAGS=0\nGPS=1\n\0";
+
+    #[test]
+    fn players_in_a_game_hear_of_joins_and_leaves() {
+        let accounts: Arc<dyn AccountStore> = Arc::new(MemoryAccounts::new(FixedEntropy(1)));
+        for name in ["Alpha", "Bravo"] {
+            handshaken(accounts.clone()).respond(&acct(name, b"hunter2")).unwrap();
+        }
+        let shared = services(accounts);
+        let mut alpha = playing(&shared, "Alpha");
+        let mut bravo = playing(&shared, "Bravo");
+        let replies = bravo.respond(&game_command(GQWK, GQWK_BODY)).unwrap();
+        assert_eq!(replies[0].code, codes::NOT_FOUND, "no game yet");
+        let replies = alpha.respond(&game_command(GPSC, GPSC_BODY)).unwrap();
+        assert_eq!((replies[0].code, replies[1].command, replies[2].command), (Tag::ZERO, WHO, MGM));
+        assert!(replies[1].body.ends_with(b"G=1\n\0"), "own +who names the game");
+        assert!(alpha.pushes().is_empty());
+        let replies = bravo.respond(&game_command(GQWK, GQWK_BODY)).unwrap();
+        assert_eq!((replies[0].code, replies[2].command), (Tag::ZERO, MGM));
+        let update = alpha.pushes();
+        assert_eq!(update.len(), 1, "the creator is told");
+        assert!(update[0].body.windows(8).any(|w| w == b"COUNT=3\n"), "server seat and two players");
+        drop(bravo);
+        let update = alpha.pushes();
+        assert!(update[0].body.windows(8).any(|w| w == b"COUNT=2\n"), "leaving is told too");
     }
 
     #[test]
