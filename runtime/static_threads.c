@@ -58,20 +58,34 @@ static inline void port_signal_thread(pid_t process, pid_t tid, int sig) {
  * hand-overs per second, a quarter of them waiting 2.4 ms on average.
  *
  * It is now an explicit baton with a run queue, with the three rules a
- * uniprocessor Windows scheduler gives a program (all threads are treated as
- * one priority level; SetThreadPriority is recorded but not applied here):
+ * uniprocessor Windows scheduler gives a program:
  *   - a thread that becomes ready after a wait goes to the FRONT and the
  *     running thread gives way at its next check (the wait-completion boost);
  *   - a thread that yields (Sleep(0), SwitchToThread) or used up its time
  *     slice goes to the BACK, and the baton is handed to the next thread
  *     directly, so a yield always lets every other ready thread run first;
  *   - a thread that was pre-empted keeps its place ahead of the yielders.
- * With nobody waiting, taking and giving the baton is one small mutex. */
+ * With nobody waiting, taking and giving the baton is one small mutex.
+ *
+ * Priorities: two classes. A thread the game put below THREAD_PRIORITY_NORMAL
+ * (the save thread is THREAD_PRIORITY_IDLE) is "background". On Windows it
+ * runs on a core the game leaves free; here it shares the one guest CPU, and
+ * with equal slices every save took up to 4 ms at a time from the frame.
+ * So a background thread
+ *   - queues behind every normal thread and never pre-empts one;
+ *   - gets the machine when no normal thread is ready (they wait, sleep or
+ *     present), and gives way at once to a normal thread that wakes up and
+ *     after ST_BACKGROUND_SLICE_NS to one that is merely ready (a yielder);
+ *   - does not get the machine when a normal thread's slice ends, unless it
+ *     has been waiting for ST_BACKGROUND_STARVE_NS (a normal thread that spins
+ *     on a background thread's work must not stall for good). */
 typedef struct StWaiter {
     struct StWaiter *next;
     pthread_cond_t cond;
     int granted;
     int front;          /* woke from a wait: runs before the yielders */
+    int background;     /* below-normal priority: runs after every normal thread */
+    long long queued;   /* st_now_ns() when it joined the run queue */
     int ready;          /* cond is initialised */
 } StWaiter;
 
@@ -82,7 +96,30 @@ static _Atomic int st_waiters;              /* length of the run queue */
 static _Atomic int st_preempt;              /* a woken thread is waiting at the front */
 static struct timespec st_slice_start;      /* when the current holder got the machine */
 static int st_owner_woken;                  /* the holder itself came from a wait: not pre-empted in its slice */
+static _Atomic int st_normal_waiters;       /* queued threads that are not background */
+static _Atomic long long st_background_since; /* queue time of the oldest background waiter, 0 = none */
+static int st_owner_background;             /* the holder is a background thread */
 #define ST_SLICE_NS 4000000ll               /* time slice among ready threads: 4 ms */
+#define ST_BACKGROUND_SLICE_NS 500000ll     /* a background holder gives way to a ready normal thread */
+#define ST_BACKGROUND_STARVE_NS 250000000ll /* a background thread waiting this long runs anyway */
+
+static int st_current_is_background(void);  /* below, with the thread bookkeeping */
+static long long st_now_ns(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (long long)now.tv_sec * 1000000000ll + now.tv_nsec;
+}
+static int st_background_starved(long long now) {
+    long long since = atomic_load_explicit(&st_background_since, memory_order_relaxed);
+    return since && now - since >= ST_BACKGROUND_STARVE_NS;
+}
+/* Caller holds st_sched. */
+static void st_note_background_since(void) {
+    long long since = 0;
+    for (StWaiter *w = st_run_head; w; w = w->next)
+        if (w->background) { since = w->queued; break; }
+    atomic_store_explicit(&st_background_since, since, memory_order_relaxed);
+}
 
 static RECOMP_TLS int st_machine_depth;
 static RECOMP_TLS StWaiter st_waiter;
@@ -124,15 +161,18 @@ void st_machine_report(void) {
 
 /* Take the machine. front: 1 = this thread just became ready after a wait,
  * 0 = it yielded / starts / was pre-empted (`ahead` keeps a pre-empted thread
- * in front of the yielders). */
+ * in front of the yielders). A background thread is never front or ahead. */
 static void st_machine_take(int front, int ahead) {
     StLockUser *me = st_lock_user();
     st_machine_acquired++;
     me->taken++;
+    int background = st_current_is_background();
+    if (background) front = ahead = 0;
     pthread_mutex_lock(&st_sched);
     if (!st_busy) {
         st_busy = 1;
         st_owner_woken = front;
+        st_owner_background = background;
         clock_gettime(CLOCK_MONOTONIC, &st_slice_start);
         pthread_mutex_unlock(&st_sched);
         return;
@@ -141,20 +181,26 @@ static void st_machine_take(int front, int ahead) {
     if (!w->ready) { pthread_cond_init(&w->cond, NULL); w->ready = 1; }
     w->granted = 0;
     w->front = front;
+    w->background = background;
+    w->queued = st_now_ns();
     w->next = NULL;
-    if (front || ahead) {
-        /* behind the woken threads that are already queued, ahead of the rest */
+    if (background) {
+        if (st_run_tail) st_run_tail->next = w; else st_run_head = w;
+        st_run_tail = w;
+    } else {
+        /* woken / pre-empted: behind the woken threads already queued, ahead
+         * of the rest; a yielder: behind the other normal threads. Either way
+         * ahead of every background thread. */
         StWaiter **link = &st_run_head;
-        while (*link && (*link)->front) link = &(*link)->next;
-        if (ahead && !front) { /* a pre-empted thread: same place, it is not "front" itself */ }
+        if (front || ahead) while (*link && (*link)->front) link = &(*link)->next;
+        else while (*link && !(*link)->background) link = &(*link)->next;
         w->next = *link;
         *link = w;
         if (!w->next) st_run_tail = w;
-    } else {
-        if (st_run_tail) st_run_tail->next = w; else st_run_head = w;
-        st_run_tail = w;
     }
     atomic_fetch_add(&st_waiters, 1);
+    if (background) st_note_background_since();
+    else atomic_fetch_add(&st_normal_waiters, 1);
     if (front && !st_owner_woken) atomic_store(&st_preempt, 1);
     struct timespec t0, t1;
     clock_gettime(CLOCK_MONOTONIC, &t0);
@@ -171,16 +217,22 @@ static void st_machine_take(int front, int ahead) {
 }
 
 /* Give the machine to the thread at the head of the run queue (the baton is
- * passed, never dropped while somebody waits). */
+ * passed, never dropped while somebody waits), or to the oldest background
+ * thread when it has starved. */
 static void st_machine_give(void) {
     pthread_mutex_lock(&st_sched);
-    StWaiter *w = st_run_head;
+    StWaiter *prev = NULL, *w = st_run_head;
+    int starved = w && !w->background && st_background_starved(st_now_ns());
+    if (starved) while (w && !w->background) { prev = w; w = w->next; }
     if (w) {
-        st_run_head = w->next;
-        if (!st_run_head) st_run_tail = NULL;
+        if (prev) prev->next = w->next; else st_run_head = w->next;
+        if (st_run_tail == w) st_run_tail = prev;
         atomic_fetch_sub(&st_waiters, 1);
+        if (w->background) st_note_background_since();
+        else atomic_fetch_sub(&st_normal_waiters, 1);
         w->granted = 1;
         st_owner_woken = w->front;
+        st_owner_background = w->background && !starved;   /* a starved one gets a whole slice */
         clock_gettime(CLOCK_MONOTONIC, &st_slice_start);
         atomic_store(&st_preempt, st_run_head && st_run_head->front && !st_owner_woken ? 1 : 0);
         pthread_cond_signal(&w->cond);
@@ -233,7 +285,10 @@ int st_machine_switch(void) {
 /* The lifted code calls this from RECOMP_BACKEDGE (every RECOMP_YIELD_EVERY
  * backward branches) and the import thunk after every API call: the running
  * thread gives way to a thread that woke up, or, among equals, when its time
- * slice is over. With an empty run queue it is two loads. */
+ * slice is over. A background holder gives way to a ready normal thread
+ * after ST_BACKGROUND_SLICE_NS; a normal holder keeps the machine when only
+ * background threads wait, until one starves. With an empty run queue it is
+ * two loads. */
 void st_machine_yield(void) {
     if (st_machine_depth <= 0 || !atomic_load_explicit(&st_waiters, memory_order_relaxed)) return;
     int preempted = atomic_load_explicit(&st_preempt, memory_order_relaxed);
@@ -241,7 +296,13 @@ void st_machine_yield(void) {
         struct timespec now;
         clock_gettime(CLOCK_MONOTONIC, &now);
         long long ran = (now.tv_sec - st_slice_start.tv_sec) * 1000000000ll + (now.tv_nsec - st_slice_start.tv_nsec);
-        if (ran < ST_SLICE_NS) return;
+        int normal_ready = atomic_load_explicit(&st_normal_waiters, memory_order_relaxed) > 0;
+        if (st_owner_background) {
+            if (ran < (normal_ready ? ST_BACKGROUND_SLICE_NS : ST_SLICE_NS)) return;
+        } else {
+            if (ran < ST_SLICE_NS) return;
+            if (!normal_ready && !st_background_starved((long long)now.tv_sec * 1000000000ll + now.tv_nsec)) return;
+        }
     }
     int depth = st_machine_depth;
     st_machine_depth = 0;
@@ -428,6 +489,13 @@ void st_thread_set_stop_hook(void (*fn)(const char *kind, uint32_t target)) {
 }
 
 uint32_t st_thread_teb(void) { return st_self_teb; }
+
+/* Scheduling class of the calling guest thread (see "the machine" above). */
+static int st_current_is_background(void) {
+    GuestMemory *memory = st_memory;
+    if (!memory || !g_teb) return 0;
+    return gta_current_thread_priority(memory, g_teb) < GTA_THREAD_PRIORITY_NORMAL;
+}
 uint32_t st_thread_id(void) { return st_self_id; }
 
 /* ================================================================== */

@@ -742,6 +742,8 @@ SB_ADAPT(sb_resume_thread, gta_resume_thread(g_mem, g_teb, GA(0), r))
 SB_ADAPT(sb_suspend_thread, gta_suspend_thread(g_mem, g_teb, GA(0), r))
 SB_ADAPT(sb_get_exit_code_thread, gta_get_exit_code_thread(g_mem, g_teb, GA(0), GA(1), r))
 SB_ADAPT(sb_exit_thread, gta_exit_thread(g_mem, g_teb, GA(0), r))
+SB_ADAPT(sb_set_thread_priority, gta_set_thread_priority(g_mem, g_teb, GA(0), GA(1), r))
+SB_ADAPT(sb_get_thread_priority, gta_get_thread_priority(g_mem, g_teb, GA(0), r))
 static int sb_sleep_ex(const uint32_t *a, uint32_t *r) {
     if (GA(0) == 0) { st_machine_switch(); *r = 0; return GM_OK; }
     int held = st_machine_release();
@@ -1180,6 +1182,8 @@ static const StaticBridge g_static[] = {
     B("kernel32.dll", "Sleep", 4, sb_sleep),
     B("kernel32.dll", "SleepEx", 8, sb_sleep_ex),
     B("kernel32.dll", "SwitchToThread", 0, sb_switch_to_thread),
+    B("kernel32.dll", "SetThreadPriority", 8, sb_set_thread_priority),
+    B("kernel32.dll", "GetThreadPriority", 4, sb_get_thread_priority),
     /* --- A6 time (gtc_exports[]) --- */
     B("kernel32.dll", "GetSystemTime", 4, sb_get_system_time),
     B("kernel32.dll", "GetLocalTime", 4, sb_get_local_time),

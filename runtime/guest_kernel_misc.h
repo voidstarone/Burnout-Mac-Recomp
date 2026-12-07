@@ -54,8 +54,7 @@
  *   MoveFileW, RemoveDirectoryW, SetEnvironmentVariableA/W (overlay over the
  *   read-only process environment profile), OutputDebugStringA/W,
  *   GetUserPreferredUILanguages (en-US from the locale profile),
- *   SetThreadPriority/GetThreadPriority/SetThreadAffinityMask/
- *   SetThreadIdealProcessor (state only), GetExitCodeProcess,
+ *   SetThreadAffinityMask/SetThreadIdealProcessor (state only), GetExitCodeProcess,
  *   InterlockedPush/Pop/FlushEntrySList and QueryDepthSList (the PE32 8-byte
  *   SLIST_HEADER, updated atomically under a host spinlock).
  *
@@ -140,15 +139,6 @@
 #define GKM_VER_AND 6u
 #define GKM_VER_OR 7u
 
-/* Thread priorities accepted by SetThreadPriority. */
-#define GKM_THREAD_PRIORITY_IDLE (-15)
-#define GKM_THREAD_PRIORITY_LOWEST (-2)
-#define GKM_THREAD_PRIORITY_BELOW_NORMAL (-1)
-#define GKM_THREAD_PRIORITY_NORMAL 0
-#define GKM_THREAD_PRIORITY_ABOVE_NORMAL 1
-#define GKM_THREAD_PRIORITY_HIGHEST 2
-#define GKM_THREAD_PRIORITY_TIME_CRITICAL 15
-
 /* PE32 SLIST_HEADER: Next(4) Depth(2) Sequence(2). */
 #define GKM_SLIST_HEADER_SIZE 8u
 
@@ -187,7 +177,6 @@ uint32_t gkm_exit_code(const GuestKernelMisc *);
 uint32_t gkm_unhandled_filter(const GuestKernelMisc *);
 uint32_t gkm_env_overrides(const GuestKernelMisc *);
 uint32_t gkm_processor_count(const GuestKernelMisc *);
-int gkm_thread_priority(const GuestKernelMisc *);
 uint32_t gkm_affinity_mask(const GuestKernelMisc *);
 uint32_t gkm_ideal_processor(const GuestKernelMisc *);
 const char *gkm_last_log(const GuestKernelMisc *);
@@ -280,10 +269,6 @@ int gkm_set_unhandled_exception_filter(GuestKernelMisc *, const uint32_t *args,
                                        uint32_t *result);
 int gkm_unhandled_exception_filter(GuestKernelMisc *, const uint32_t *args,
                                    uint32_t *result);
-int gkm_set_thread_priority(GuestKernelMisc *, const uint32_t *args,
-                            uint32_t *result);
-int gkm_get_thread_priority(GuestKernelMisc *, const uint32_t *args,
-                            uint32_t *result);
 int gkm_set_thread_affinity_mask(GuestKernelMisc *, const uint32_t *args,
                                  uint32_t *result);
 int gkm_set_thread_ideal_processor(GuestKernelMisc *, const uint32_t *args,

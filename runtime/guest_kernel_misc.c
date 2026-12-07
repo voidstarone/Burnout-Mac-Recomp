@@ -72,7 +72,6 @@ struct GuestKernelMisc {
     uint32_t edx_valid;
     uint32_t edx;
 
-    int32_t thread_priority;
     uint32_t thread_affinity;
     uint32_t ideal_processor;
 
@@ -1666,40 +1665,6 @@ static int thread_handle_ok(uint32_t handle) {
     return gh_lookup(handle, GH_KIND_THREAD, NULL) != NULL;
 }
 
-int gkm_set_thread_priority(GuestKernelMisc *km, const uint32_t *args,
-                            uint32_t *result) {
-    if (!km) return GM_UNSUPPORTED;
-    uint32_t handle = args[0];
-    int32_t priority = (int32_t)args[1];
-    if (!thread_handle_ok(handle)) {
-        set_error(km, GKM_ERROR_INVALID_HANDLE);
-        *result = 0;
-        return GM_OK;
-    }
-    int valid = (priority >= -15 && priority <= -1) ||
-                (priority >= 0 && priority <= 15);
-    if (!valid) {
-        set_error(km, GKM_ERROR_INVALID_PARAMETER);
-        *result = 0;
-        return GM_OK;
-    }
-    km->thread_priority = priority;
-    *result = 1;
-    return GM_OK;
-}
-
-int gkm_get_thread_priority(GuestKernelMisc *km, const uint32_t *args,
-                            uint32_t *result) {
-    if (!km) return GM_UNSUPPORTED;
-    if (!thread_handle_ok(args[0])) {
-        set_error(km, GKM_ERROR_INVALID_HANDLE);
-        *result = 0xffffffffu;   /* THREAD_PRIORITY_ERROR_RETURN */
-        return GM_OK;
-    }
-    *result = (uint32_t)km->thread_priority;
-    return GM_OK;
-}
-
 int gkm_set_thread_affinity_mask(GuestKernelMisc *km, const uint32_t *args,
                                  uint32_t *result) {
     if (!km) return GM_UNSUPPORTED;
@@ -1887,7 +1852,6 @@ int gkm_create(GuestMemory *mem, GuestProcessHeap *heap, GuestPathMap *map,
     km->env = env;
     km->env_count = env_count;
     km->exit_code = GKM_STILL_ACTIVE;
-    km->thread_priority = GKM_THREAD_PRIORITY_NORMAL;
     /* Processor count = the number of guest CPUs this runtime really runs:
      * ONE. The machine lock (runtime/static_threads.c) lets exactly one guest
      * thread execute at a time, so the guest lives on a uniprocessor and is
@@ -1957,9 +1921,6 @@ uint32_t gkm_env_overrides(const GuestKernelMisc *km) {
 }
 uint32_t gkm_processor_count(const GuestKernelMisc *km) {
     return km ? km->processor_count : 0;
-}
-int gkm_thread_priority(const GuestKernelMisc *km) {
-    return km ? km->thread_priority : 0;
 }
 uint32_t gkm_affinity_mask(const GuestKernelMisc *km) {
     return km ? km->affinity_mask : 0;
@@ -2039,8 +2000,6 @@ const GuestKernelMiscExport kernel32_misc_exports[] = {
     { "kernel32.dll", "SetUnhandledExceptionFilter", 4,
       gkm_set_unhandled_exception_filter },
     { "kernel32.dll", "UnhandledExceptionFilter", 4, gkm_unhandled_exception_filter },
-    { "kernel32.dll", "SetThreadPriority", 8, gkm_set_thread_priority },
-    { "kernel32.dll", "GetThreadPriority", 4, gkm_get_thread_priority },
     { "kernel32.dll", "SetThreadAffinityMask", 8, gkm_set_thread_affinity_mask },
     { "kernel32.dll", "SetThreadIdealProcessor", 8, gkm_set_thread_ideal_processor },
     { "kernel32.dll", "CreateProcessW", 40, gkm_create_process_w },

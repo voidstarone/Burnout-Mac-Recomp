@@ -220,6 +220,7 @@ enum {
 #define PORT_VK_DOWN 0x28u
 #define PORT_VK_INSERT 0x2Du
 #define PORT_VK_DELETE 0x2Eu
+#define PORT_VK_F1 0x70u    /* F2..F12 follow: 0x71..0x7B */
 #define PORT_VK_PAD_A 0xC001u
 #define PORT_VK_PAD_B 0xC002u
 #define PORT_VK_PAD_X 0xC003u

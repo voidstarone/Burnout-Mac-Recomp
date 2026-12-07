@@ -5,6 +5,7 @@
 #include <pthread.h>
 #include <sched.h>
 #include <stdlib.h>
+#include <string.h>
 #include <time.h>
 #include <errno.h>
 
@@ -25,6 +26,14 @@ static pthread_once_t gta_once=PTHREAD_ONCE_INIT;
 static GtaThreadLauncher launcher;
 static GtaThreadExitHook exit_hook;
 static uint32_t next_thread_id=0x1008u;
+
+/* SetThreadPriority values, by thread id: a priority belongs to the thread,
+ * not to one of its handles (DuplicateHandle and gta_open_current_thread give
+ * one thread several objects), and the main thread has no object at all.
+ * A thread that is not listed runs at THREAD_PRIORITY_NORMAL. Guarded by
+ * gta_lock; an entry is freed when its thread exits. */
+#define GTA_PRIORITY_SLOTS 128u
+static struct {uint32_t thread_id;int32_t priority;} priorities[GTA_PRIORITY_SLOTS];
 
 /* Exit waits use CLOCK_MONOTONIC deadlines, so the condition variable must use
  * the same clock instead of the default CLOCK_REALTIME. */
@@ -314,7 +323,75 @@ void gta_note_thread_exit_id(uint32_t thread_id,uint32_t exit_code){
     pthread_mutex_lock(&gta_lock);
     for(GtaThread *t=threads;t;t=t->next)
         if(t->thread_id==thread_id && !t->dead)mark_exited(t,exit_code);
+    for(uint32_t i=0;i<GTA_PRIORITY_SLOTS;i++)
+        if(priorities[i].thread_id==thread_id)priorities[i].thread_id=0;
     pthread_mutex_unlock(&gta_lock);
+}
+
+/* ------------------------------------------------------- thread priority */
+
+/* Caller holds gta_lock. */
+static int32_t priority_of(uint32_t thread_id){
+    for(uint32_t i=0;i<GTA_PRIORITY_SLOTS;i++)
+        if(priorities[i].thread_id==thread_id)return priorities[i].priority;
+    return GTA_THREAD_PRIORITY_NORMAL;
+}
+/* Caller holds gta_lock. 0 when the table is full. */
+static int store_priority(uint32_t thread_id,int32_t priority){
+    uint32_t free_slot=GTA_PRIORITY_SLOTS;
+    for(uint32_t i=0;i<GTA_PRIORITY_SLOTS;i++){
+        if(priorities[i].thread_id==thread_id){priorities[i].priority=priority;return 1;}
+        if(!priorities[i].thread_id && free_slot==GTA_PRIORITY_SLOTS)free_slot=i;
+    }
+    if(free_slot==GTA_PRIORITY_SLOTS)return 0;
+    priorities[free_slot].thread_id=thread_id;priorities[free_slot].priority=priority;
+    return 1;
+}
+/* The thread a handle names: the current-thread pseudo-handle or a thread
+ * object. 0 = invalid handle. */
+static uint32_t thread_of_handle(GuestMemory *memory,uint32_t teb,uint32_t handle){
+    uint32_t id=0;
+    if(handle==GTA_CURRENT_THREAD_HANDLE){
+        if(current_thread(memory,teb,&id))return 0;
+        return id;
+    }
+    GtaThread *t=acquire(handle);
+    if(!t)return 0;
+    pthread_mutex_lock(&gta_lock);id=t->thread_id;drop_reference(t);pthread_mutex_unlock(&gta_lock);
+    return id;
+}
+static int valid_priority(int32_t priority){
+    return priority==GTA_THREAD_PRIORITY_IDLE || priority==GTA_THREAD_PRIORITY_TIME_CRITICAL ||
+           (priority>=GTA_THREAD_PRIORITY_LOWEST && priority<=GTA_THREAD_PRIORITY_HIGHEST);
+}
+int gta_set_thread_priority(GuestMemory *memory,uint32_t teb,uint32_t handle,uint32_t priority,
+                            uint32_t *result){
+    if(!memory || !result)return GM_UNSUPPORTED;
+    uint32_t id=thread_of_handle(memory,teb,handle);
+    if(!id){*result=0;return last_error(memory,teb,GTA_ERROR_INVALID_HANDLE);}
+    if(!valid_priority((int32_t)priority)){*result=0;return last_error(memory,teb,GTA_ERROR_INVALID_PARAMETER);}
+    pthread_mutex_lock(&gta_lock);
+    int stored=store_priority(id,(int32_t)priority);
+    pthread_mutex_unlock(&gta_lock);
+    if(!stored){*result=0;return last_error(memory,teb,GTA_ERROR_NOT_ENOUGH_MEMORY);}
+    *result=1;return GM_OK;
+}
+int gta_get_thread_priority(GuestMemory *memory,uint32_t teb,uint32_t handle,uint32_t *result){
+    if(!memory || !result)return GM_UNSUPPORTED;
+    uint32_t id=thread_of_handle(memory,teb,handle);
+    if(!id){*result=GTA_THREAD_PRIORITY_ERROR_RETURN;return last_error(memory,teb,GTA_ERROR_INVALID_HANDLE);}
+    pthread_mutex_lock(&gta_lock);
+    int32_t priority=priority_of(id);
+    pthread_mutex_unlock(&gta_lock);
+    *result=(uint32_t)priority;return GM_OK;
+}
+int32_t gta_current_thread_priority(GuestMemory *memory,uint32_t teb){
+    uint32_t id;
+    if(current_thread(memory,teb,&id))return GTA_THREAD_PRIORITY_NORMAL;
+    pthread_mutex_lock(&gta_lock);
+    int32_t priority=priority_of(id);
+    pthread_mutex_unlock(&gta_lock);
+    return priority;
 }
 int gta_wait_thread(uint32_t handle,uint32_t milliseconds,uint32_t *result){
     if(!result)return GM_UNSUPPORTED;
@@ -352,7 +429,10 @@ void gta_reset_for_tests(void){
         pthread_mutex_unlock(&gta_lock);
         if(!gh_close(handle))break;
     }
-    pthread_mutex_lock(&gta_lock);next_thread_id=0x1008u;pthread_mutex_unlock(&gta_lock);
+    pthread_mutex_lock(&gta_lock);
+    next_thread_id=0x1008u;
+    memset(priorities,0,sizeof priorities);
+    pthread_mutex_unlock(&gta_lock);
 }
 /* Wiring list for runtime/win32_api_table.c. */
 const GtaExport gta_exports[]={
@@ -364,5 +444,7 @@ const GtaExport gta_exports[]={
     {"kernel32.dll","Sleep",4,(void*)gta_sleep},
     {"kernel32.dll","SleepEx",8,(void*)gta_sleep_ex},
     {"kernel32.dll","SwitchToThread",0,(void*)gta_switch_to_thread},
+    {"kernel32.dll","SetThreadPriority",8,(void*)gta_set_thread_priority},
+    {"kernel32.dll","GetThreadPriority",4,(void*)gta_get_thread_priority},
 };
 const uint32_t gta_export_count=(uint32_t)(sizeof(gta_exports)/sizeof(gta_exports[0]));

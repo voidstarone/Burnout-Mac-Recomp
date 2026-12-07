@@ -91,7 +91,7 @@ static uint32_t vk_for_event(NSEvent *ev) {
         case 51: return PORT_VK_BACK;       /* delete = backspace */
         case 53: return PORT_VK_ESCAPE;
         case 56: case 60: return PORT_VK_SHIFT;
-        case 59: return PORT_VK_CONTROL;
+        case 59: case 62: return PORT_VK_CONTROL;
         case 58: case 61: return PORT_VK_MENU;   /* option = Alt */
         case 116: return PORT_VK_PRIOR;          /* page up */
         case 121: return PORT_VK_NEXT;           /* page down */
@@ -102,6 +102,22 @@ static uint32_t vk_for_event(NSEvent *ev) {
         case 125: return PORT_VK_DOWN;
         case 126: return PORT_VK_UP;
         case 117: return PORT_VK_DELETE;
+        /* F1..F12 (VK_F1 = 0x70; the pause menu pages switch with F1/F2).
+         * macOS key codes are not in order. On Apple keyboards the top row
+         * sends these only with fn held, or with "Use F1, F2, etc. keys as
+         * standard function keys" turned on. */
+        case 122: return PORT_VK_F1;
+        case 120: return PORT_VK_F1 + 1;
+        case 99:  return PORT_VK_F1 + 2;
+        case 118: return PORT_VK_F1 + 3;
+        case 96:  return PORT_VK_F1 + 4;
+        case 97:  return PORT_VK_F1 + 5;
+        case 98:  return PORT_VK_F1 + 6;
+        case 100: return PORT_VK_F1 + 7;
+        case 101: return PORT_VK_F1 + 8;
+        case 109: return PORT_VK_F1 + 9;
+        case 103: return PORT_VK_F1 + 10;
+        case 111: return PORT_VK_F1 + 11;
         default: break;
     }
     NSString *s = ev.charactersIgnoringModifiers;
@@ -126,6 +142,22 @@ static uint32_t vk_for_event(NSEvent *ev) {
 - (void)keyUp:(NSEvent *)ev {
     uint32_t vk = vk_for_event(ev);
     if (vk) port_post_host_input(PORT_GU_INPUT_KEY_UP, 0, 0, vk);
+}
+/* Shift, Control and Option never arrive as keyDown/keyUp: macOS reports
+ * them as a change of the modifier flags. */
+- (void)flagsChanged:(NSEvent *)ev {
+    NSEventModifierFlags flag;
+    switch (ev.keyCode) {
+        case 56: case 60: flag = NSEventModifierFlagShift; break;
+        case 59: case 62: flag = NSEventModifierFlagControl; break;
+        case 58: case 61: flag = NSEventModifierFlagOption; break;
+        default: return;
+    }
+    uint32_t vk = vk_for_event(ev);
+    if (!vk) return;
+    BOOL down = (ev.modifierFlags & flag) != 0;
+    if (down) autopilot_stop();
+    port_post_host_input(down ? PORT_GU_INPUT_KEY_DOWN : PORT_GU_INPUT_KEY_UP, 0, 0, vk);
 }
 @end
 

@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+- **Frame drops while the game saves (fixed)**: the game runs its save thread at
+  `THREAD_PRIORITY_IDLE`, but the single-guest-CPU scheduler ignored priorities, so the save thread
+  took 4 ms turns alongside the game threads and a save cost about 5–13 fps for several seconds.
+  `SetThreadPriority`/`GetThreadPriority` now keep one priority per thread (`guest_thread_api`, no
+  longer one process-wide value in `guest_kernel_misc`), and threads below normal priority run only
+  when no normal thread is ready, give way to one after 0.5 ms, and get a turn anyway after waiting
+  250 ms.
+- **macOS: F1–F12 and modifier keys**: the AppKit host now maps the function keys (the pause menu
+  pages switch with F1/F2; on Apple keyboards hold fn unless the top row is set to standard function
+  keys) and delivers Shift, Control and Option, which macOS reports through `flagsChanged:` rather
+  than as key presses.
+
 ## 0.2.0 — 2026-12-05
 Clean-room on-device **Lazy JIT** release — distributable APK with zero game code or assets.
 - **On-device x86-32 Cranelift Lazy JIT (`jit/`, `libubjit.a`)**: translates `BurnoutParadise.exe`

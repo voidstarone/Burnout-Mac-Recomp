@@ -15,14 +15,27 @@
  * thread. A mutex owned by the exiting thread is abandoned, so a later waiter
  * receives WAIT_ABANDONED.
  *
+ * SetThreadPriority/GetThreadPriority keep one priority per thread; the
+ * runtime's guest scheduler reads it with gta_current_thread_priority().
+ *
  * Not modelled (named stop): SECURITY_ATTRIBUTES, suspending an already
  * running guest thread, alertable sleeps (no APC queue), Sleep(INFINITE),
- * thread priorities/affinity/desktop. */
+ * thread affinity/desktop. */
 #define GTA_STILL_ACTIVE 259u
 #define GTA_CREATE_SUSPENDED 0x00000004u
 #define GTA_ERROR_INVALID_HANDLE 6u
 #define GTA_ERROR_NOT_ENOUGH_MEMORY 8u
 #define GTA_ERROR_INVALID_PARAMETER 87u
+#define GTA_CURRENT_THREAD_HANDLE 0xFFFFFFFEu   /* GetCurrentThread() */
+/* Thread priorities accepted by SetThreadPriority (winbase.h). */
+#define GTA_THREAD_PRIORITY_IDLE (-15)
+#define GTA_THREAD_PRIORITY_LOWEST (-2)
+#define GTA_THREAD_PRIORITY_BELOW_NORMAL (-1)
+#define GTA_THREAD_PRIORITY_NORMAL 0
+#define GTA_THREAD_PRIORITY_ABOVE_NORMAL 1
+#define GTA_THREAD_PRIORITY_HIGHEST 2
+#define GTA_THREAD_PRIORITY_TIME_CRITICAL 15
+#define GTA_THREAD_PRIORITY_ERROR_RETURN 0x7FFFFFFFu
 /* Named model stops in this module's own range; GM_* stays the shared
  * guest-memory contract. */
 enum { GTA_STOP_NO_LAUNCHER=0x100, GTA_STOP_THREAD_EXIT=0x101, GTA_STOP_INVALID_THREAD=0x102 };
@@ -56,6 +69,14 @@ int gta_exit_thread(GuestMemory *,uint32_t teb,uint32_t exit_code,uint32_t *resu
 int gta_sleep(uint32_t milliseconds,uint32_t *result);
 int gta_sleep_ex(uint32_t milliseconds,uint32_t alertable,uint32_t *result);
 int gta_switch_to_thread(uint32_t *result);
+/* kernel32!SetThreadPriority / GetThreadPriority. The handle may be the
+ * current-thread pseudo-handle. */
+int gta_set_thread_priority(GuestMemory *,uint32_t teb,uint32_t handle,uint32_t priority,
+                            uint32_t *result);
+int gta_get_thread_priority(GuestMemory *,uint32_t teb,uint32_t handle,uint32_t *result);
+/* Priority of the thread whose TEB is `teb` (THREAD_PRIORITY_NORMAL when it
+ * never set one). */
+int32_t gta_current_thread_priority(GuestMemory *,uint32_t teb);
 /* Runtime callbacks: the AOT runtime reports a finished guest thread here. */
 int gta_note_thread_exit(uint32_t handle,uint32_t exit_code);
 /* Wait hook installed into guest_sync_objects: WAIT_OBJECT_0 / WAIT_TIMEOUT. */
