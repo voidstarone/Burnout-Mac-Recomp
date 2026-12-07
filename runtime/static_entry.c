@@ -63,6 +63,7 @@
 #include "guest_locale.h"
 #include "guest_path_map.h"
 #include "port_short_video.h"
+#include "port_webcam.h"
 #include "guest_file_api.h"
 #include "guest_peb.h"
 #include "guest_process_heap.h"
@@ -1249,6 +1250,7 @@ const uint32_t recomp_dispatch_count = 0;
 
 static void static_dinput_thunk(void);
 static void static_wbem_thunk(void);
+static void static_webcam_thunk(void);
 extern int port_skip_online_login, port_skip_online_args, port_skip_online_keep;
 extern int port_skip_online_error, port_auto_confirm_frames;
 void port_auto_confirm(unsigned frames);
@@ -1261,6 +1263,8 @@ static const uint32_t g_ub_override_vas[] = {
     0x005D2490u, /* skip-online-error (when called from 0x005EC101) */
     0x0050C280u, /* grant-added-vehicles */
     0x006FC030u, /* added-vehicles-no-pack */
+    PWC_OPEN_VA, /* webcam: open the platform camera (runtime/port_webcam.h) */
+    PWC_GET_FRAME_VA, /* webcam: copy the newest camera frame */
 };
 
 int ub_jit_is_override_va(uint32_t va) {
@@ -1324,6 +1328,13 @@ int ub_jit_try_host(uint32_t va, uint32_t expected_ret, uint32_t *next_va, int *
         *next_va = g_next;
         return 1;
     }
+    if (port_webcam_is_trap(va)) {
+        cpu->c_dispatch_count++;
+        cpu->c_pending_trap = va;
+        static_webcam_thunk();
+        *next_va = g_next;
+        return 1;
+    }
     /* 3. Fast Win32 API import thunk */
     if (va >= THUNK_BASE && va < THUNK_BASE + MAX_IMPORTS * THUNK_STRIDE) {
         uint32_t i = (va - THUNK_BASE) / THUNK_STRIDE;
@@ -1382,6 +1393,8 @@ int ub_jit_try_host(uint32_t va, uint32_t expected_ret, uint32_t *next_va, int *
         }
         return 0; /* run original body of 0x0050C280 via unwrapped_table */
     }
+    if (va == PWC_OPEN_VA || va == PWC_GET_FRAME_VA)
+        return port_webcam_hook(va, next_va, abandoned);
     if (va == 0x006FC030u) {
         if (port_is_added_vehicle(MEM32(g_ecx), MEM32(g_ecx + 4u))) {
             g_eax = 0x26u;
@@ -1836,10 +1849,25 @@ static void static_wbem_thunk(void) {
     g_next = ret_va;
 }
 
+/* Webcam IMediaControl method (runtime/port_webcam.c), same protocol. */
+static void static_webcam_thunk(void) {
+    uint32_t trap = g_pending_d3d9, esp = g_esp, ret_va = 0;
+    memcpy(&ret_va, g_flat + esp, 4);
+    uint32_t eax = g_eax;
+    const char *what = "?";
+    int pop = port_webcam_call(trap, (const uint32_t *)(g_flat + esp + 4), &eax, &what);
+    if (getenv("PORT_TRACE_API")) fprintf(stderr, "PORT_WEBCAM %s this=%08X -> 0x%08X ret=0x%08X\n", what, MEM32(esp + 4), eax, ret_va);
+    if (pop < 0) named_stop("webcam-stop", "quartz.dll", what, trap);
+    g_eax = eax;
+    g_esp = esp + 4 + (uint32_t)pop;
+    g_next = ret_va;
+}
+
 recomp_func_t recomp_lookup(uint32_t va) {
     if (d3d9t_is_trap(va)) { g_pending_d3d9 = va; return static_d3d9_thunk; }
     if (va >= 0x6e3f0000u && va < 0x6e400000u) { g_pending_d3d9 = va; return static_wbem_thunk; }
     if (va >= 0x6e000000u && va < 0x6e400000u) { g_pending_d3d9 = va; return static_dinput_thunk; }
+    if (port_webcam_is_trap(va)) { g_pending_d3d9 = va; return static_webcam_thunk; }
     /* IAT slots and thunk addresses must fall through to recomp_lookup_import. */
     if (va >= THUNK_BASE && va < THUNK_BASE + MAX_IMPORTS * THUNK_STRIDE)
         return NULL;

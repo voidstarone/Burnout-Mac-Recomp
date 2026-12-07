@@ -98,12 +98,19 @@ r = subprocess.run([CC, '-O2', '-std=gnu11', *COMMON, *INC, '-c', str(host), '-o
                    capture_output=True, text=True)
 if r.returncode:
     print('FAIL mac_host.m', r.stderr[-1500:]); sys.exit(1)
+camera_obj = OUT / 'obj' / 'mac_camera.o'
+r = subprocess.run([CC, '-O2', '-fobjc-arc', '-std=gnu11', *COMMON, *INC,
+                    '-c', str(ROOT / 'macos' / 'mac_camera.m'), '-o', str(camera_obj)],
+                   capture_output=True, text=True)
+if r.returncode:
+    print('FAIL mac_camera.m', r.stderr[-1500:]); sys.exit(1)
 
 exe = OUT / 'burnout-mac'
-(OUT / 'link.rsp').write_text('\n'.join(str(o) for o in objs) + '\n' + str(host_obj))
+(OUT / 'link.rsp').write_text('\n'.join(str(o) for o in objs) + '\n' + str(host_obj) + '\n' + str(camera_obj))
 r = subprocess.run([CXX, '-o', str(exe), f'@{OUT / "link.rsp"}', str(args.jit_lib.resolve()), *EXTRA_LIBS,
                     '-framework', 'Cocoa', '-framework', 'Metal', '-framework', 'QuartzCore',
                     '-framework', 'CoreAudio', '-framework', 'AudioToolbox',
+                    '-framework', 'AVFoundation', '-framework', 'CoreMedia', '-framework', 'CoreVideo',
                     # weak, optional: the packed dynamic-code table (AOT builds only)
                     '-Wl,-U,_port_dyn_table', '-Wl,-U,_port_dyn_count',
                     '-lm', '-lpthread'], capture_output=True, text=True)

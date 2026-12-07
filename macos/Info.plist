@@ -30,5 +30,7 @@
     <string>The game files you chose are in your Documents folder.</string>
     <key>NSDesktopFolderUsageDescription</key>
     <string>The game files you chose are on your Desktop.</string>
+    <key>NSCameraUsageDescription</key>
+    <string>The game uses your camera for the photo on your driving licence.</string>
 </dict>
 </plist>
