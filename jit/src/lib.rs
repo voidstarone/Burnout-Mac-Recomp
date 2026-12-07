@@ -13,6 +13,8 @@ pub mod lower;
 pub mod lower_fp;
 pub mod mmx;
 pub mod sha256;
+#[cfg(test)]
+mod test_host;
 pub mod x87;
 
 use crate::arena::{CodeTable, WxArena};

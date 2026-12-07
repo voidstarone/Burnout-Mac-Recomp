@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 
 const CACHE_MAGIC: &[u8; 8] = b"TMJIT001";
-const CACHE_VERSION: u32 = 2;
+const CACHE_VERSION: u32 = 3;
 const RECORD_MAGIC: u32 = 0x5245_4331; // "REC1"
 
 pub const FLAG_EH_BODY: u32 = 1;

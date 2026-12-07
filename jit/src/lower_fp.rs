@@ -9,7 +9,7 @@ use crate::mmx::*;
 use crate::x87::*;
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::types;
-use cranelift_codegen::ir::{InstBuilder, Value};
+use cranelift_codegen::ir::{ConstantData, InstBuilder, Value};
 use iced_x86::{Instruction, Mnemonic, OpKind, Register};
 
 #[inline]
@@ -120,15 +120,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 let ptr = self.mem_host_ptr(ins);
                 self.b.ins().load(ty, mf_xmm(), ptr, 0)
             }
-            _ => {
-                let z = self.b.ins().iconst(types::I64, 0);
-                let v = self.b.ins().splat(types::I64X2, z);
-                if ty == types::I64X2 {
-                    v
-                } else {
-                    self.b.ins().bitcast(ty, mf_xmm(), v)
-                }
-            }
+            _ => self.zero_vec(ty),
         }
     }
 
@@ -542,6 +534,324 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         let tag = pack_mmx(op, dst, src, src_is_mem, src_is_imm, imm);
         self.call_mmx_or_sse(HelperId::MmxOp, tag, ea, None, None);
         Ok(true)
+    }
+
+    /// Zero 128-bit vector of type `ty`.
+    fn zero_vec(&mut self, ty: types::Type) -> Value {
+        if ty.lane_type().is_float() {
+            let z = if ty == types::F32X4 { self.b.ins().f32const(0.0) } else { self.b.ins().f64const(0.0) };
+            return self.b.ins().splat(ty, z);
+        }
+        let z = self.b.ins().iconst(ty.lane_type(), 0);
+        self.b.ins().splat(ty, z)
+    }
+
+    /// `out[i] = concat(a, b)[mask[i]]` on bytes (`mask[i]` in 0..32).
+    fn shuffle_bytes(&mut self, a: Value, b: Value, mask: [u8; 16]) -> Value {
+        let imm = self.b.func.dfg.immediates.push(ConstantData::from(&mask[..]));
+        self.b.ins().shuffle(a, b, imm)
+    }
+
+    /// Byte mask for a shuffle of `width`-byte elements: `elems[i]` is the source
+    /// element of output element `i` (elements of the second vector follow the first).
+    fn element_mask(width: usize, elems: &[usize]) -> [u8; 16] {
+        let mut mask = [0u8; 16];
+        for (i, &e) in elems.iter().enumerate() {
+            for k in 0..width {
+                mask[i * width + k] = (e * width + k) as u8;
+            }
+        }
+        mask
+    }
+
+    /// Even and odd 16-bit lanes of `v`, each widened to its 32-bit lane.
+    fn widen_words(&mut self, v: Value, signed: bool) -> (Value, Value) {
+        let sixteen = self.b.ins().iconst(types::I32, 16);
+        if signed {
+            let up = self.b.ins().ishl(v, sixteen);
+            (self.b.ins().sshr(up, sixteen), self.b.ins().sshr(v, sixteen))
+        } else {
+            let up = self.b.ins().ishl(v, sixteen);
+            (self.b.ins().ushr(up, sixteen), self.b.ins().ushr(v, sixteen))
+        }
+    }
+
+    /// Packed SSE2 integer ops with a direct Cranelift vector equivalent (the
+    /// multiplies, saturating arithmetic, packs, unpacks, shuffles and immediate
+    /// shifts that video and audio decoders are made of). Returns false for
+    /// everything else, which then goes to the `tm_jit_sse_op` helper.
+    fn try_lower_sse_int(&mut self, ins: &Instruction, m: Mnemonic) -> bool {
+        use types::{I16X8, I32X4, I64X2, I8X16};
+        #[cfg(test)]
+        if tests::HELPER_ONLY.load(std::sync::atomic::Ordering::Relaxed) {
+            return false;
+        }
+        let op0_xmm = if ins.op0_kind() == OpKind::Register { xmm_index(ins.op0_register()) } else { None };
+        let src_ok = ins.op_count() >= 2
+            && match ins.op1_kind() {
+                OpKind::Register => xmm_index(ins.op1_register()).is_some(),
+                OpKind::Memory => true,
+                _ => false,
+            };
+        match m {
+            // ---------------- element-wise, one IR instruction ----------------
+            Mnemonic::Pmullw | Mnemonic::Paddsw | Mnemonic::Psubsw | Mnemonic::Paddusw | Mnemonic::Psubusw
+            | Mnemonic::Pavgw | Mnemonic::Pminsw | Mnemonic::Pmaxsw | Mnemonic::Paddsb | Mnemonic::Psubsb
+            | Mnemonic::Paddusb | Mnemonic::Psubusb | Mnemonic::Pavgb | Mnemonic::Pminub | Mnemonic::Pmaxub => {
+                let (Some(d), true) = (op0_xmm, src_ok) else { return false };
+                let ty = match m {
+                    Mnemonic::Paddsb | Mnemonic::Psubsb | Mnemonic::Paddusb | Mnemonic::Psubusb
+                    | Mnemonic::Pavgb | Mnemonic::Pminub | Mnemonic::Pmaxub => I8X16,
+                    _ => I16X8,
+                };
+                let a = self.read_xmm_vec(d, ty);
+                let b = self.read_op_vec(ins, 1, ty);
+                let r = match m {
+                    Mnemonic::Pmullw => self.b.ins().imul(a, b),
+                    Mnemonic::Paddsb | Mnemonic::Paddsw => self.b.ins().sadd_sat(a, b),
+                    Mnemonic::Psubsb | Mnemonic::Psubsw => self.b.ins().ssub_sat(a, b),
+                    Mnemonic::Paddusb | Mnemonic::Paddusw => self.b.ins().uadd_sat(a, b),
+                    Mnemonic::Psubusb | Mnemonic::Psubusw => self.b.ins().usub_sat(a, b),
+                    Mnemonic::Pavgb | Mnemonic::Pavgw => self.b.ins().avg_round(a, b),
+                    Mnemonic::Pminsw => self.b.ins().smin(a, b),
+                    Mnemonic::Pmaxsw => self.b.ins().smax(a, b),
+                    Mnemonic::Pminub => self.b.ins().umin(a, b),
+                    _ => self.b.ins().umax(a, b),
+                };
+                self.write_xmm_vec(d, r);
+                true
+            }
+
+            // ---------------- 16x16 multiplies through 32-bit lanes ----------------
+            Mnemonic::Pmulhw | Mnemonic::Pmulhuw => {
+                let (Some(d), true) = (op0_xmm, src_ok) else { return false };
+                let signed = m == Mnemonic::Pmulhw;
+                let a = self.read_xmm_vec(d, I32X4);
+                let b = self.read_op_vec(ins, 1, I32X4);
+                let (ae, ao) = self.widen_words(a, signed);
+                let (be, bo) = self.widen_words(b, signed);
+                let pe = self.b.ins().imul(ae, be);
+                let po = self.b.ins().imul(ao, bo);
+                // High word of each product, back in its own 16-bit lane.
+                let sixteen = self.b.ins().iconst(types::I32, 16);
+                let even = self.b.ins().ushr(pe, sixteen);
+                let odd_down = self.b.ins().ushr(po, sixteen);
+                let odd = self.b.ins().ishl(odd_down, sixteen);
+                let r = self.b.ins().bor(even, odd);
+                self.write_xmm_vec(d, r);
+                true
+            }
+            Mnemonic::Pmaddwd => {
+                let (Some(d), true) = (op0_xmm, src_ok) else { return false };
+                let a = self.read_xmm_vec(d, I32X4);
+                let b = self.read_op_vec(ins, 1, I32X4);
+                let (ae, ao) = self.widen_words(a, true);
+                let (be, bo) = self.widen_words(b, true);
+                let pe = self.b.ins().imul(ae, be);
+                let po = self.b.ins().imul(ao, bo);
+                let r = self.b.ins().iadd(pe, po);
+                self.write_xmm_vec(d, r);
+                true
+            }
+            Mnemonic::Pmuludq => {
+                let (Some(d), true) = (op0_xmm, src_ok) else { return false };
+                let a = self.read_xmm_vec(d, I64X2);
+                let b = self.read_op_vec(ins, 1, I64X2);
+                let low = self.b.ins().iconst(types::I64, 0xFFFF_FFFF);
+                let mask = self.b.ins().splat(I64X2, low);
+                let al = self.b.ins().band(a, mask);
+                let bl = self.b.ins().band(b, mask);
+                let r = self.b.ins().imul(al, bl);
+                self.write_xmm_vec(d, r);
+                true
+            }
+
+            // ---------------- packs (saturating narrow) ----------------
+            Mnemonic::Packsswb | Mnemonic::Packuswb | Mnemonic::Packssdw => {
+                let (Some(d), true) = (op0_xmm, src_ok) else { return false };
+                let ty = if m == Mnemonic::Packssdw { I32X4 } else { I16X8 };
+                let a = self.read_xmm_vec(d, ty);
+                let b = self.read_op_vec(ins, 1, ty);
+                let r = if m == Mnemonic::Packuswb {
+                    self.b.ins().unarrow(a, b)
+                } else {
+                    self.b.ins().snarrow(a, b)
+                };
+                self.write_xmm_vec(d, r);
+                true
+            }
+
+            // ---------------- shifts by an immediate count ----------------
+            Mnemonic::Psllw | Mnemonic::Pslld | Mnemonic::Psllq | Mnemonic::Psrlw | Mnemonic::Psrld
+            | Mnemonic::Psrlq | Mnemonic::Psraw | Mnemonic::Psrad => {
+                let Some(d) = op0_xmm else { return false };
+                if ins.op_count() < 2 || ins.op1_kind() != OpKind::Immediate8 {
+                    return false; // count in a register or memory: helper
+                }
+                let (ty, bits) = match m {
+                    Mnemonic::Psllw | Mnemonic::Psrlw | Mnemonic::Psraw => (I16X8, 16u32),
+                    Mnemonic::Pslld | Mnemonic::Psrld | Mnemonic::Psrad => (I32X4, 32),
+                    _ => (I64X2, 64),
+                };
+                let count = ins.immediate8() as u32;
+                let arithmetic = matches!(m, Mnemonic::Psraw | Mnemonic::Psrad);
+                let r = if count >= bits && !arithmetic {
+                    self.zero_vec(ty)
+                } else {
+                    let a = self.read_xmm_vec(d, ty);
+                    let n = self.b.ins().iconst(types::I32, count.min(bits - 1) as i64);
+                    match m {
+                        Mnemonic::Psllw | Mnemonic::Pslld | Mnemonic::Psllq => self.b.ins().ishl(a, n),
+                        Mnemonic::Psraw | Mnemonic::Psrad => self.b.ins().sshr(a, n),
+                        _ => self.b.ins().ushr(a, n),
+                    }
+                };
+                self.write_xmm_vec(d, r);
+                true
+            }
+            Mnemonic::Pslldq | Mnemonic::Psrldq => {
+                let Some(d) = op0_xmm else { return false };
+                if ins.op_count() < 2 || ins.op1_kind() != OpKind::Immediate8 {
+                    return false;
+                }
+                let n = (ins.immediate8() as usize).min(16);
+                let mut mask = [16u8; 16]; // 16 = first byte of the zero vector
+                for i in 0..16 {
+                    if m == Mnemonic::Psrldq {
+                        if i + n < 16 {
+                            mask[i] = (i + n) as u8;
+                        }
+                    } else if i >= n {
+                        mask[i] = (i - n) as u8;
+                    }
+                }
+                let a = self.read_xmm_vec(d, I8X16);
+                let z = self.zero_vec(I8X16);
+                let r = self.shuffle_bytes(a, z, mask);
+                self.write_xmm_vec(d, r);
+                true
+            }
+
+            // ---------------- shuffles and unpacks ----------------
+            Mnemonic::Pshufd | Mnemonic::Pshuflw | Mnemonic::Pshufhw => {
+                let (Some(d), true) = (op0_xmm, src_ok) else { return false };
+                if ins.op_count() < 3 || ins.op2_kind() != OpKind::Immediate8 {
+                    return false;
+                }
+                let imm = ins.immediate8() as usize;
+                let pick = |i: usize| (imm >> (2 * i)) & 3;
+                let mask = match m {
+                    Mnemonic::Pshufd => Self::element_mask(4, &[pick(0), pick(1), pick(2), pick(3)]),
+                    Mnemonic::Pshuflw => Self::element_mask(2, &[pick(0), pick(1), pick(2), pick(3), 4, 5, 6, 7]),
+                    _ => Self::element_mask(2, &[0, 1, 2, 3, 4 + pick(0), 4 + pick(1), 4 + pick(2), 4 + pick(3)]),
+                };
+                let s = self.read_op_vec(ins, 1, I8X16);
+                let r = self.shuffle_bytes(s, s, mask);
+                self.write_xmm_vec(d, r);
+                true
+            }
+            Mnemonic::Shufps | Mnemonic::Shufpd => {
+                let (Some(d), true) = (op0_xmm, src_ok) else { return false };
+                if ins.op_count() < 3 || ins.op2_kind() != OpKind::Immediate8 {
+                    return false;
+                }
+                let imm = ins.immediate8() as usize;
+                let mask = if m == Mnemonic::Shufps {
+                    Self::element_mask(4, &[imm & 3, (imm >> 2) & 3, 4 + ((imm >> 4) & 3), 4 + ((imm >> 6) & 3)])
+                } else {
+                    Self::element_mask(8, &[imm & 1, 2 + ((imm >> 1) & 1)])
+                };
+                let a = self.read_xmm_vec(d, I8X16);
+                let b = self.read_op_vec(ins, 1, I8X16);
+                let r = self.shuffle_bytes(a, b, mask);
+                self.write_xmm_vec(d, r);
+                true
+            }
+            Mnemonic::Punpcklbw | Mnemonic::Punpckhbw | Mnemonic::Punpcklwd | Mnemonic::Punpckhwd
+            | Mnemonic::Punpckldq | Mnemonic::Punpckhdq | Mnemonic::Punpcklqdq | Mnemonic::Punpckhqdq
+            | Mnemonic::Unpcklps | Mnemonic::Unpckhps | Mnemonic::Unpcklpd | Mnemonic::Unpckhpd => {
+                let (Some(d), true) = (op0_xmm, src_ok) else { return false };
+                let width = match m {
+                    Mnemonic::Punpcklbw | Mnemonic::Punpckhbw => 1usize,
+                    Mnemonic::Punpcklwd | Mnemonic::Punpckhwd => 2,
+                    Mnemonic::Punpckldq | Mnemonic::Punpckhdq | Mnemonic::Unpcklps | Mnemonic::Unpckhps => 4,
+                    _ => 8,
+                };
+                let high = matches!(
+                    m,
+                    Mnemonic::Punpckhbw | Mnemonic::Punpckhwd | Mnemonic::Punpckhdq | Mnemonic::Punpckhqdq
+                        | Mnemonic::Unpckhps | Mnemonic::Unpckhpd
+                );
+                let count = 16 / width; // elements per vector
+                let first = if high { count / 2 } else { 0 };
+                let mut elems = [0usize; 16];
+                for k in 0..count / 2 {
+                    elems[2 * k] = first + k;
+                    elems[2 * k + 1] = count + first + k;
+                }
+                let mask = Self::element_mask(width, &elems[..count]);
+                let a = self.read_xmm_vec(d, I8X16);
+                let b = self.read_op_vec(ins, 1, I8X16);
+                let r = self.shuffle_bytes(a, b, mask);
+                self.write_xmm_vec(d, r);
+                true
+            }
+
+            // ---------------- to and from general registers ----------------
+            Mnemonic::Pmovmskb | Mnemonic::Movmskps | Mnemonic::Movmskpd => {
+                if ins.op_count() < 2 || ins.op0_kind() != OpKind::Register || ins.op1_kind() != OpKind::Register {
+                    return false;
+                }
+                let (Some((g, 4, _)), Some(s)) = (gpr_info(ins.op0_register()), xmm_index(ins.op1_register())) else {
+                    return false;
+                };
+                let ty = match m {
+                    Mnemonic::Pmovmskb => I8X16,
+                    Mnemonic::Movmskps => I32X4,
+                    _ => I64X2,
+                };
+                let v = self.read_xmm_vec(s, ty);
+                let r = self.b.ins().vhigh_bits(types::I32, v);
+                self.write_gpr32(g, r);
+                true
+            }
+            Mnemonic::Pextrw => {
+                if ins.op_count() < 3 || ins.op0_kind() != OpKind::Register || ins.op1_kind() != OpKind::Register {
+                    return false;
+                }
+                let (Some((g, 4, _)), Some(s)) = (gpr_info(ins.op0_register()), xmm_index(ins.op1_register())) else {
+                    return false;
+                };
+                let v = self.read_xmm_vec(s, I16X8);
+                let lane = self.b.ins().extractlane(v, ins.immediate8() & 7);
+                let r = self.b.ins().uextend(types::I32, lane);
+                self.write_gpr32(g, r);
+                true
+            }
+            Mnemonic::Pinsrw => {
+                let Some(d) = op0_xmm else { return false };
+                if ins.op_count() < 3 {
+                    return false;
+                }
+                let word = match ins.op1_kind() {
+                    OpKind::Memory => {
+                        let ptr = self.mem_host_ptr(ins);
+                        self.b.ins().load(types::I16, mf_xmm(), ptr, 0)
+                    }
+                    OpKind::Register => {
+                        let Some((g, _, false)) = gpr_info(ins.op1_register()) else { return false };
+                        let full = self.read_gpr32(g);
+                        self.b.ins().ireduce(types::I16, full)
+                    }
+                    _ => return false,
+                };
+                let a = self.read_xmm_vec(d, I16X8);
+                let r = self.b.ins().insertlane(a, word, ins.immediate8() & 7);
+                self.write_xmm_vec(d, r);
+                true
+            }
+            _ => false,
+        }
     }
 
     fn try_lower_sse(&mut self, ins: &Instruction, m: Mnemonic) -> Result<bool, String> {
@@ -1083,6 +1393,10 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             _ => {}
         }
 
+        if self.try_lower_sse_int(ins, m) {
+            return Ok(true);
+        }
+
         // Dispatch remaining SSE/SSE2 ops to `tm_jit_sse_op`.
         let sse_op = match m {
             Mnemonic::Packsswb => SSE_PACKSSWB,
@@ -1235,5 +1549,202 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         let tag = pack_mmx(sse_op, dst, src, src_is_mem, src_is_imm, imm);
         self.call_mmx_or_sse(HelperId::SseOp, tag, ea, sync_gpr, read_gpr);
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::cpu::RecompCpu;
+    use crate::decoder::MappedPe32;
+    use crate::lower::{compile_function, compile_function_for_isa, patch_relocs};
+    use std::collections::HashSet;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// Makes `try_lower_sse_int` decline everything, so the same guest code can be
+    /// compiled once through the `tm_jit_sse_op` helper as the reference.
+    pub(super) static HELPER_ONLY: AtomicBool = AtomicBool::new(false);
+
+    const CODE_VA: u32 = 0x0040_1000;
+    const DATA_VA: u32 = 0x4000;
+    const STACK_VA: u32 = 0x8000;
+    const RETURN_VA: u32 = 0x1234_5678;
+
+    /// (name, guest bytes). xmm0 is the destination, xmm1 / [eax] / ecx the source.
+    fn cases() -> Vec<(String, Vec<u8>)> {
+        let mut out: Vec<(String, Vec<u8>)> = Vec::new();
+        // 66 0F <op> /r, register and memory source
+        for (name, op) in [
+            ("pmullw", 0xD5u8), ("paddsw", 0xED), ("psubsw", 0xE9), ("paddusw", 0xDD), ("psubusw", 0xD9),
+            ("pavgw", 0xE3), ("pminsw", 0xEA), ("pmaxsw", 0xEE), ("paddsb", 0xEC), ("psubsb", 0xE8),
+            ("paddusb", 0xDC), ("psubusb", 0xD8), ("pavgb", 0xE0), ("pminub", 0xDA), ("pmaxub", 0xDE),
+            ("pmulhw", 0xE5), ("pmulhuw", 0xE4), ("pmaddwd", 0xF5), ("pmuludq", 0xF4),
+            ("packsswb", 0x63), ("packuswb", 0x67), ("packssdw", 0x6B),
+            ("punpcklbw", 0x60), ("punpcklwd", 0x61), ("punpckldq", 0x62), ("punpcklqdq", 0x6C),
+            ("punpckhbw", 0x68), ("punpckhwd", 0x69), ("punpckhdq", 0x6A), ("punpckhqdq", 0x6D),
+            ("unpcklpd", 0x14), ("unpckhpd", 0x15),
+        ] {
+            out.push((format!("{name} xmm0, xmm1"), vec![0x66, 0x0F, op, 0xC1]));
+            out.push((format!("{name} xmm0, [eax]"), vec![0x66, 0x0F, op, 0x00]));
+        }
+        for (name, op) in [("unpcklps", 0x14u8), ("unpckhps", 0x15)] {
+            out.push((format!("{name} xmm0, xmm1"), vec![0x0F, op, 0xC1]));
+            out.push((format!("{name} xmm0, [eax]"), vec![0x0F, op, 0x00]));
+        }
+        // shifts by immediate: 66 0F 71/72/73 /n ib
+        for (name, op, modrm, bits) in [
+            ("psllw", 0x71u8, 0xF0u8, 16u8), ("psrlw", 0x71, 0xD0, 16), ("psraw", 0x71, 0xE0, 16),
+            ("pslld", 0x72, 0xF0, 32), ("psrld", 0x72, 0xD0, 32), ("psrad", 0x72, 0xE0, 32),
+            ("psllq", 0x73, 0xF0, 64), ("psrlq", 0x73, 0xD0, 64),
+            ("pslldq", 0x73, 0xF8, 16), ("psrldq", 0x73, 0xD8, 16),
+        ] {
+            for count in [0u8, 1, 3, 7, bits - 1, bits, bits + 1, 200] {
+                out.push((format!("{name} xmm0, {count}"), vec![0x66, 0x0F, op, modrm, count]));
+            }
+        }
+        // shuffles with an immediate selector
+        for imm in [0x00u8, 0x1B, 0x4E, 0xB1, 0xE4, 0xFF, 0x27, 0x93] {
+            for (name, prefix) in [("pshufd", Some(0x66u8)), ("pshuflw", Some(0xF2)), ("pshufhw", Some(0xF3))] {
+                for modrm in [0xC1u8, 0x00] {
+                    let mut code: Vec<u8> = prefix.into_iter().collect();
+                    code.extend_from_slice(&[0x0F, 0x70, modrm, imm]);
+                    out.push((format!("{name} xmm0, {modrm:#x}, {imm:#x}"), code));
+                }
+            }
+            for modrm in [0xC1u8, 0x00] {
+                out.push((format!("shufps xmm0, {modrm:#x}, {imm:#x}"), vec![0x0F, 0xC6, modrm, imm]));
+                out.push((format!("shufpd xmm0, {modrm:#x}, {imm:#x}"), vec![0x66, 0x0F, 0xC6, modrm, imm]));
+            }
+        }
+        // to and from general registers
+        out.push(("pmovmskb eax, xmm1".into(), vec![0x66, 0x0F, 0xD7, 0xC1]));
+        out.push(("movmskps eax, xmm1".into(), vec![0x0F, 0x50, 0xC1]));
+        out.push(("movmskpd eax, xmm1".into(), vec![0x66, 0x0F, 0x50, 0xC1]));
+        for lane in [0u8, 3, 7, 13] {
+            out.push((format!("pextrw eax, xmm1, {lane}"), vec![0x66, 0x0F, 0xC5, 0xC1, lane]));
+            out.push((format!("pinsrw xmm0, ecx, {lane}"), vec![0x66, 0x0F, 0xC4, 0xC1, lane]));
+            out.push((format!("pinsrw xmm0, [eax], {lane}"), vec![0x66, 0x0F, 0xC4, 0x00, lane]));
+        }
+        for (_, code) in out.iter_mut() {
+            code.push(0xC3); // ret
+        }
+        out
+    }
+
+    fn image(code: &[u8]) -> (Vec<u8>, MappedPe32) {
+        let mut img = vec![0u8; 0x2000];
+        img[0x1000..0x1000 + code.len()].copy_from_slice(code);
+        let pe = MappedPe32 {
+            base: 0x0040_0000,
+            bytes: img.as_ptr(),
+            size: img.len(),
+            code_lo: CODE_VA,
+            code_hi: CODE_VA + code.len() as u32,
+        };
+        (img, pe)
+    }
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        /// 16 bytes whose 16-bit lanes are often saturation / sign edge values.
+        fn vector(&mut self) -> [u8; 16] {
+            const EDGES: [u16; 8] = [0, 1, 0x7FFF, 0x8000, 0x8001, 0xFFFF, 0x00FF, 0xFF80];
+            let mut v = [0u8; 16];
+            for lane in 0..8 {
+                let r = self.next();
+                let word = if r & 1 == 0 { EDGES[((r >> 1) & 7) as usize] } else { (r >> 16) as u16 };
+                v[lane * 2..lane * 2 + 2].copy_from_slice(&word.to_le_bytes());
+            }
+            v
+        }
+    }
+
+    /// The guest-visible result of one run: (xmm0, xmm1, eax, ecx, returned VA).
+    type Outcome = ([u8; 16], [u8; 16], u32, u32, u32);
+
+    unsafe fn run(func: crate::cpu::TmJitFn, a: [u8; 16], b: [u8; 16], gpr: u32) -> Outcome {
+        let mut mem = vec![0u8; 0x10000];
+        mem[DATA_VA as usize..DATA_VA as usize + 16].copy_from_slice(&b);
+        mem[STACK_VA as usize..STACK_VA as usize + 4].copy_from_slice(&RETURN_VA.to_le_bytes());
+        let mut cpu: Box<RecompCpu> = Box::new(core::mem::zeroed());
+        cpu.c_xmm[0] = a;
+        cpu.c_xmm[1] = b;
+        cpu.c_eax = DATA_VA;
+        cpu.c_ecx = gpr;
+        cpu.c_esp = STACK_VA;
+        cpu.c_mxcsr = 0x1F80;
+        let next = func(&mut *cpu, mem.as_ptr() as usize);
+        (cpu.c_xmm[0], cpu.c_xmm[1], cpu.c_eax, cpu.c_ecx, next)
+    }
+
+    fn compile(arena: &crate::arena::WxArena, code: &[u8], helper_only: bool) -> crate::cpu::TmJitFn {
+        let (_img, pe) = image(code);
+        let decoded = crate::decoder::decode_function(&pe, CODE_VA, |_| false).unwrap();
+        HELPER_ONLY.store(helper_only, Ordering::Relaxed);
+        let compiled = compile_function(&decoded, &HashSet::new()).unwrap();
+        HELPER_ONLY.store(false, Ordering::Relaxed);
+        // (The reference may be helper-free too: a few of these were native already.)
+        if !helper_only {
+            assert!(compiled.relocs.is_empty(), "still calls a helper: {code:02x?}");
+        }
+        let mut bytes = compiled.bytes;
+        patch_relocs(&mut bytes, &compiled.relocs).unwrap();
+        unsafe { core::mem::transmute(arena.emit(&bytes).unwrap()) }
+    }
+
+    /// One test (not one per instruction): HELPER_ONLY is process-wide.
+    #[test]
+    fn inline_sse2_integer_ops_match_the_helper() {
+        let arena = crate::arena::WxArena::new();
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+        for (name, code) in cases() {
+            let inline = compile(&arena, &code, false);
+            let reference = compile(&arena, &code, true);
+            for round in 0..300 {
+                let (a, b, gpr) = (rng.vector(), rng.vector(), rng.next() as u32);
+                let got = unsafe { run(inline, a, b, gpr) };
+                let want = unsafe { run(reference, a, b, gpr) };
+                assert_eq!(got, want, "{name} round {round}: xmm0={a:02x?} src={b:02x?} ecx={gpr:#x}");
+                assert_eq!(got.4, RETURN_VA, "{name}");
+            }
+        }
+    }
+
+    /// ... and for an x86-64 host, with the instruction sets `host_isa` enables there.
+    #[test]
+    fn inline_sse2_integer_ops_compile_for_x86_64() {
+        use cranelift_codegen::settings::{self, Configurable};
+        let mut flags = settings::builder();
+        flags.set("opt_level", "speed").unwrap();
+        flags.set("is_pic", "false").unwrap();
+        let triple: target_lexicon::Triple = "x86_64-unknown-linux-gnu".parse().unwrap();
+        let mut builder = cranelift_codegen::isa::lookup(triple).unwrap();
+        builder.enable("has_sse3").unwrap();
+        builder.enable("has_ssse3").unwrap();
+        builder.enable("has_sse41").unwrap();
+        builder.enable("has_popcnt").unwrap();
+        let isa = builder.finish(settings::Flags::new(flags)).unwrap();
+        for (name, code) in cases() {
+            let (_img, pe) = image(&code);
+            let decoded = crate::decoder::decode_function(&pe, CODE_VA, |_| false).unwrap();
+            let compiled = compile_function_for_isa(&decoded, isa.as_ref(), &HashSet::new());
+            assert!(compiled.is_ok(), "{name}: {:?}", compiled.err());
+        }
+    }
+
+    /// The same instructions must also lower for the Android device.
+    #[test]
+    fn inline_sse2_integer_ops_compile_for_android() {
+        for (name, code) in cases() {
+            let (_img, pe) = image(&code);
+            let decoded = crate::decoder::decode_function(&pe, CODE_VA, |_| false).unwrap();
+            let compiled = compile_function_for_isa(&decoded, crate::lower::aarch64_android_isa(), &HashSet::new());
+            assert!(compiled.is_ok(), "{name}: {:?}", compiled.err());
+        }
     }
 }

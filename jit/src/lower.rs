@@ -58,6 +58,9 @@ fn host_isa() -> &'static dyn cranelift_codegen::isa::TargetIsa {
             .expect("unsupported host arch");
         #[cfg(target_arch = "x86_64")]
         {
+            // SSE4.1 hosts have SSE3/SSSE3; Cranelift wants each named (pshufb for shuffles).
+            let _ = isa_builder.enable("has_sse3");
+            let _ = isa_builder.enable("has_ssse3");
             let _ = isa_builder.enable("has_sse41");
             let _ = isa_builder.enable("has_popcnt");
         }

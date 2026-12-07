@@ -190,6 +190,17 @@ impl WxArena {
     }
 }
 
+/// macOS forbids reading CTR_EL0 from user space; libSystem provides the flush.
+#[cfg(target_os = "macos")]
+#[inline]
+fn clear_icache(start: *const u8, len: usize) {
+    extern "C" {
+        fn sys_icache_invalidate(start: *mut core::ffi::c_void, len: usize);
+    }
+    unsafe { sys_icache_invalidate(start as *mut core::ffi::c_void, len) }
+}
+
+#[cfg(not(target_os = "macos"))]
 #[inline]
 fn clear_icache(start: *const u8, len: usize) {
     #[cfg(target_arch = "aarch64")]
