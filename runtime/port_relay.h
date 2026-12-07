@@ -11,9 +11,11 @@
  * server's `pers` reply (`RELAY=<32 hex digits>`), which the runtime sees in
  * the lobby stream it carries.
  *
- * Active only while the development transport is allowed
- * (port_online_plaintext_allowed); otherwise every call here is a no-op and
- * the plain host socket call is made. */
+ * Active only while the game's connections to the server have a transport
+ * (port_online_transport_available: development or TLS tunnel); otherwise
+ * every call here is a no-op and the plain host socket call is made. The
+ * relay itself is plain UDP to the server's address in both cases: the
+ * ticket comes over the protected lobby connection. */
 #include <stddef.h>
 #include <stdint.h>
 #include <sys/socket.h>
@@ -21,8 +23,8 @@
 #include <netinet/in.h>
 #include <sys/uio.h>
 
-/* Whether this run sends game traffic through the relay (online with the
- * development transport). True from start-up, before any ticket arrives. */
+/* Whether this run sends game traffic through the relay (online with a
+ * transport). True from start-up, before any ticket arrives. */
 int port_relay_enabled(void);
 
 /* Looks for the relay ticket in data received on stream socket `fd`. */

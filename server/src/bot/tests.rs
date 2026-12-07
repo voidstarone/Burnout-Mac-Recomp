@@ -31,6 +31,7 @@ fn services() -> LobbyServices {
     LobbyServices {
         accounts: Arc::new(MemoryAccounts::new(FixedEntropy(1))),
         logins: Arc::new(LoginThrottle::new(ThrottlePolicy::default(), SystemClock)),
+        signups: Arc::new(crate::signups::SignupLimit::new(Default::default(), SystemClock)),
         login_tokens: Arc::new(crate::login_tokens::MemoryLoginTokens::new(FixedEntropy(0x5c))),
         wall_clock: Arc::new(FixedWallClock),
         buddy: BuddyTarget { address: Ipv4Addr::LOCALHOST, port: 13505 },

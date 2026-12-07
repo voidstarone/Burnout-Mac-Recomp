@@ -21,6 +21,8 @@
 #include <unistd.h>
 
 #include "port_host_api.h"
+#include "port_online.h"
+#include "mac_tunnel.h"
 #import "mac_game_window.h"
 
 /* --- image entry points (linked into the same binary) ------------------- */
@@ -396,6 +398,36 @@ static NSString *find_nls(NSString *userRoot) {
     return nil;
 }
 
+/* The project's public online server, used unless another is named. */
+static const char kDefaultOnlineServer[] = "burnout.ratbum.com";
+
+/* Online play: the server comes from --online-server, PORT_ONLINE_SERVER, the
+ * OnlineServer user default (`defaults write dev.plum.burnoutport.macos
+ * OnlineServer <host>`), else kDefaultOnlineServer. "off" in any of them
+ * keeps the game offline. A public server is reached through the TLS proxy
+ * (mac_tunnel.h), whose loopback port the runtime finds in
+ * PORT_ONLINE_TUNNEL; a local development server needs none. */
+static void start_online_tunnel(void) {
+    if (!getenv("PORT_ONLINE_SERVER")) {
+        NSString *server = [[NSUserDefaults standardUserDefaults] stringForKey:@"OnlineServer"];
+        setenv("PORT_ONLINE_SERVER", server.length ? server.UTF8String : kDefaultOnlineServer, 1);
+    }
+    if (!strcasecmp(getenv("PORT_ONLINE_SERVER"), "off")) {
+        unsetenv("PORT_ONLINE_SERVER");
+        fprintf(stderr, "PORT_NOTE online play off\n");
+        return;
+    }
+    if (!port_online_server() || port_online_plaintext_allowed()) return;
+    uint16_t port = mac_tunnel_start(port_online_server(), port_online_server_port(), getenv("PORT_ONLINE_CA"));
+    if (!port) {
+        fprintf(stderr, "PORT_NOTE the TLS tunnel did not start; online play is unavailable\n");
+        return;
+    }
+    char value[8];
+    snprintf(value, sizeof value, "%u", port);
+    setenv("PORT_ONLINE_TUNNEL", value, 1);
+}
+
 /* Started from Finder there is no terminal: keep the log with the user data. */
 static void log_to_file_without_terminal(const char *user) {
     if (isatty(STDERR_FILENO)) return;
@@ -414,8 +446,9 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--skip-intro")) skip_intro = 1;
         else if (!strcmp(argv[i], "--fullscreen")) full_screen = 1;
         else if (!strcmp(argv[i], "--windowed")) full_screen = 0;
+        else if (!strcmp(argv[i], "--online-server") && i + 1 < argc) setenv("PORT_ONLINE_SERVER", argv[++i], 1);
         else {
-            fprintf(stderr, "usage: %s [--game <game folder>] [--user <dir>] [--nls <c_1252.nls>] [--skip-intro] [--fullscreen | --windowed]\n", argv[0]);
+            fprintf(stderr, "usage: %s [--game <game folder>] [--user <dir>] [--nls <c_1252.nls>] [--skip-intro] [--fullscreen | --windowed] [--online-server <host>[:<port>] | off]\n", argv[0]);
             return 2;
         }
     }
@@ -450,6 +483,7 @@ int main(int argc, char **argv) {
         setenv("DXVK_SHADER_CACHE_PATH", shader_cache, 0);
     }
     use_bundled_dxvk(argv[0]);
+    start_online_tunnel();
 
     @autoreleasepool {
         NSApplication *app = [NSApplication sharedApplication];

@@ -9,7 +9,8 @@
 //! - [`mailboxes`]: pushes from one player's session to another's connection;
 //! - [`connection`]: one TCP connection driven by a [`connection::Responder`];
 //! - [`redirector`]: the responder for the redirector the game contacts first;
-//! - [`session`]: the responder for the lobby server proper.
+//! - [`session`]: the responder for the lobby server proper;
+//! - [`service`]: a responder type served over any stream (plain or tunnel).
 
 pub mod connection;
 pub mod fields;
@@ -19,4 +20,5 @@ pub mod messages;
 pub mod packet;
 pub mod password;
 pub mod redirector;
+pub mod service;
 pub mod session;

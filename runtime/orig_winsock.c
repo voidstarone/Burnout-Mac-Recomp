@@ -200,13 +200,48 @@ static int ws_bind(const uint32_t *a, uint32_t *r) {        /* (s, name, namelen
     *r = 0;
     return GM_OK;
 }
+/* Connects stream socket `fd`, meant for the online server's port `port`
+ * (network byte order), to the front end's TLS proxy instead, and writes the
+ * tunnel header naming that port (port_online.h, server/src/tunnel/mod.rs).
+ * The proxy is on loopback, so a blocking connect and write finish at once;
+ * the socket's blocking mode is restored after. Returns 0 or an errno. */
+static int connect_through_tunnel(int fd, uint16_t port) {
+    struct sockaddr_in proxy; memset(&proxy, 0, sizeof proxy);
+    proxy.sin_family = AF_INET;
+    proxy.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    proxy.sin_port = htons(port_online_tunnel_port());
+    uint8_t header[6] = { 'P', 'T', 'N', '1', 0, 0 };
+    memcpy(header + 4, &port, 2);                           /* already big-endian */
+    int flags = fcntl(fd, F_GETFL), err = 0;
+    if (flags < 0) return errno;
+    if ((flags & O_NONBLOCK) && fcntl(fd, F_SETFL, flags & ~O_NONBLOCK) < 0) return errno;
+    if (connect(fd, (struct sockaddr *)&proxy, sizeof proxy)) err = errno;
+    else if (send(fd, header, sizeof header, MSG_NOSIGNAL) != (ssize_t)sizeof header) err = errno ? errno : EIO;
+    if ((flags & O_NONBLOCK) && fcntl(fd, F_SETFL, flags) < 0 && !err) err = errno;
+    return err;
+}
 static int ws_connect(const uint32_t *a, uint32_t *r) {
     int fd = fd_of(GA(0)); struct sockaddr_in sa;
     if (fd < 0) FAIL(WSAENOTSOCK_);
     int e = addr_in(GA(1), GA(2), &sa);
     if (e) FAIL((uint32_t)e);
-    if (trace()) fprintf(stderr, "PORT_NET connect(0x%X, %s:%u)%s\n", GA(0), inet_ntoa(sa.sin_addr), ntohs(sa.sin_port), unreachable(&sa) ? " -> no route (PORT_OFFLINE)" : "");
+    int tunnel = port_online_is_server(&sa) && !port_online_plaintext_allowed();
+    if (trace()) fprintf(stderr, "PORT_NET connect(0x%X, %s:%u)%s%s\n", GA(0), inet_ntoa(sa.sin_addr), ntohs(sa.sin_port),
+                         unreachable(&sa) ? " -> no route (PORT_OFFLINE)" : "", tunnel ? " -> TLS tunnel" : "");
     if (unreachable(&sa)) FAIL(WSAENETUNREACH_);
+    if (tunnel) {
+        if (!port_online_tunnel_port()) {
+            static int noted;
+            if (!noted++) fprintf(stderr, "PORT_NOTE connect to the online server: no TLS tunnel (PORT_ONLINE_TUNNEL) and the plain transport is for local servers only -> WSAENETUNREACH\n");
+            FAIL(WSAENETUNREACH_);
+        }
+        int held = st_machine_release();
+        int err = connect_through_tunnel(fd, sa.sin_port);
+        st_machine_reacquire(held);
+        if (err) FAIL(map_errno(err));
+        *r = 0;
+        return GM_OK;
+    }
     int held = st_machine_release();
     int rc = connect(fd, (struct sockaddr *)&sa, sizeof sa), err = errno;
     st_machine_reacquire(held);

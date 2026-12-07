@@ -29,16 +29,15 @@ static int g_tail_fd = -1;
 
 static int enabled(void) {
     static int value = -1;
-    if (value < 0) value = port_online_plaintext_allowed();
+    if (value < 0) value = port_online_transport_available();
     return value;
 }
 
 static int relay_endpoint(struct sockaddr_in *out) {
-    const char *server = port_online_server();
     memset(out, 0, sizeof *out);
     out->sin_family = AF_INET;
     out->sin_port = htons((uint16_t)RELAY_PORT);
-    return server && inet_pton(AF_INET, server, &out->sin_addr) == 1;
+    return port_online_server_address(&out->sin_addr);
 }
 
 static int hex_value(char c) {

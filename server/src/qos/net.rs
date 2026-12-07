@@ -2,17 +2,16 @@
 
 use super::http::{self, HttpError, QosHttpRequest, QosPath};
 use super::service::{self, QosService, Ticket, MAX_PROBE_LEN};
-use crate::limits::ConnectionLimiter;
 use crate::random::Entropy;
-use std::io::{self, Read, Write};
-use std::net::{IpAddr, SocketAddr, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
+use crate::serving::{StreamService, TimedStream};
+use std::io;
+use std::net::{IpAddr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
 /// Time a client gets to send its request head.
 const HTTP_TIMEOUT: Duration = Duration::from_secs(5);
-const MAX_HTTP_CONNECTIONS: usize = 16;
 
 /// The answer to one parsed request.
 fn answer<E: Entropy + Send>(service: &QosService<E>, peer: IpAddr, request: &QosHttpRequest) -> Vec<u8> {
@@ -44,10 +43,14 @@ fn answer<E: Entropy + Send>(service: &QosService<E>, peer: IpAddr, request: &Qo
 }
 
 /// Reads one request head, answers it and closes the connection.
-fn serve_http<E: Entropy + Send>(stream: &mut TcpStream, service: &QosService<E>, log: &dyn Fn(&str)) -> io::Result<()> {
-    stream.set_read_timeout(Some(HTTP_TIMEOUT))?;
-    stream.set_write_timeout(Some(HTTP_TIMEOUT))?;
-    let peer = stream.peer_addr()?.ip();
+fn serve_http<E: Entropy + Send>(
+    stream: &mut dyn TimedStream,
+    peer: IpAddr,
+    service: &QosService<E>,
+    log: &dyn Fn(&str),
+    log_replies: bool,
+) -> io::Result<()> {
+    stream.set_timeouts(Some(HTTP_TIMEOUT), Some(HTTP_TIMEOUT))?;
     let mut received = Vec::with_capacity(512);
     let mut chunk = [0u8; 512];
     let parsed = loop {
@@ -67,10 +70,12 @@ fn serve_http<E: Entropy + Send>(stream: &mut TcpStream, service: &QosService<E>
         Ok(request) => {
             log(&format!("{:?} {}", request.path, request_line(&received)));
             let response = answer(service, peer, request);
-            // Development log: the ticket in the reply, to match against probes.
-            let text = String::from_utf8_lossy(&response);
-            let body = text.split_once("\r\n\r\n").map_or("", |(_, body)| body);
-            log(&format!("  -> {}", body.split_whitespace().collect::<String>()));
+            if log_replies {
+                // Development log: the ticket in the reply, to match against probes.
+                let text = String::from_utf8_lossy(&response);
+                let body = text.split_once("\r\n\r\n").map_or("", |(_, body)| body);
+                log(&format!("  -> {}", body.split_whitespace().collect::<String>()));
+            }
             response
         }
         Err(e) => {
@@ -88,26 +93,27 @@ fn request_line(received: &[u8]) -> String {
     String::from_utf8_lossy(line).into_owned()
 }
 
-pub fn spawn_http<E: Entropy + Send + 'static>(
-    listener: TcpListener,
+/// The QoS HTTP service (`/qos/qos`, `/qos/firewall`, `/qos/firetype`):
+/// one request per connection.
+pub struct QosHttpService<E: Entropy + Send> {
     service: Arc<QosService<E>>,
     log: Arc<dyn Fn(&str) + Send + Sync>,
-) -> thread::JoinHandle<()> {
-    let limiter = ConnectionLimiter::new(MAX_HTTP_CONNECTIONS);
-    thread::spawn(move || {
-        for stream in listener.incoming() {
-            let Ok(mut stream) = stream else { continue };
-            let Some(slot) = limiter.claim() else { continue };
-            let service = Arc::clone(&service);
-            let log = Arc::clone(&log);
-            thread::spawn(move || {
-                if let Err(e) = serve_http(&mut stream, &service, &*log) {
-                    log(&format!("connection error: {e}"));
-                }
-                drop(slot);
-            });
+    /// Log each reply body (with its ticket): local development only.
+    log_replies: bool,
+}
+
+impl<E: Entropy + Send> QosHttpService<E> {
+    pub fn new(service: Arc<QosService<E>>, log: Arc<dyn Fn(&str) + Send + Sync>, log_replies: bool) -> Self {
+        Self { service, log, log_replies }
+    }
+}
+
+impl<E: Entropy + Send + Sync> StreamService for QosHttpService<E> {
+    fn serve(&self, stream: &mut dyn TimedStream, peer: SocketAddr, _id: u64) {
+        if let Err(e) = serve_http(stream, peer.ip(), &self.service, &*self.log, self.log_replies) {
+            (self.log)(&format!("connection error: {e}"));
         }
-    })
+    }
 }
 
 /// The latency-probe port: answers the probes the service accepts.

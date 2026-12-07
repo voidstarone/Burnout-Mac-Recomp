@@ -8,6 +8,7 @@
 //! a client that answers nothing for the idle timeout is dropped.
 
 use super::packet::{FrameDecoder, FrameError, Packet, Tag};
+use crate::serving::TimedStream;
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::time::{Duration, Instant};
@@ -112,9 +113,9 @@ fn is_timeout(error: &io::Error) -> bool {
 }
 
 /// Runs one connection until it ends. `stream` must already have its read
-/// timeout set to `limits.push_poll` (see [`serve_tcp`]). `observe` sees
+/// timeout set to `limits.push_poll` (see [`serve_timed`]). `observe` sees
 /// every packet in and out, for logging.
-pub fn serve<S: Read + Write>(
+pub fn serve<S: Read + Write + ?Sized>(
     stream: &mut S,
     responder: &mut dyn Responder,
     limits: &ConnectionLimits,
@@ -189,17 +190,15 @@ pub fn serve<S: Read + Write>(
     }
 }
 
-/// Runs one TCP connection, setting its timeouts first.
-pub fn serve_tcp(
-    stream: &mut std::net::TcpStream,
+/// Runs one connection (plain TCP or the TLS tunnel), setting its timeouts first.
+pub fn serve_timed(
+    stream: &mut dyn TimedStream,
     responder: &mut dyn Responder,
     limits: &ConnectionLimits,
     observe: &mut dyn FnMut(Direction, &Packet),
 ) -> Closed {
-    if let Err(e) = stream.set_read_timeout(Some(limits.push_poll.min(limits.keepalive_interval).max(Duration::from_millis(1)))) {
-        return Closed::Io(e);
-    }
-    if let Err(e) = stream.set_write_timeout(Some(limits.idle_timeout)) {
+    let poll = limits.push_poll.min(limits.keepalive_interval).max(Duration::from_millis(1));
+    if let Err(e) = stream.set_timeouts(Some(poll), Some(limits.idle_timeout)) {
         return Closed::Io(e);
     }
     serve(stream, responder, limits, observe)

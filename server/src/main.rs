@@ -5,10 +5,16 @@
 //!
 //! Commands:
 //! - `capture`: record every byte on the given ports, answer nothing;
-//! - `serve`: answer the redirector (`@tic`, `@dir`) and the lobby handshake
-//!   and lobby (`addr`, `skey`, `news`, `sele`, `acct`, `auth`), printing
-//!   every packet. The first command not handled yet is printed, then the
-//!   connection is closed. Accounts are kept in `--accounts FILE`.
+//! - `serve`: run the server: redirector, lobby, QoS and the game-traffic
+//!   relay. Accounts are kept in `--accounts FILE`. Two transports:
+//!   - local development (default): plain TCP on each service's own port,
+//!     every packet printed (password fields never). Clients must name a
+//!     loopback or private-network address (docs/ONLINE-SECURITY.md, rule 2).
+//!   - public (`--tls-cert`, `--tls-key`): every TCP service behind one TLS 1.3
+//!     port (`tunnel.rs`, default 21841); the log names commands, never
+//!     packet contents (rule 13). `--public-address` is the address players
+//!     reach, handed out in `@dir`, QoS and game lists, when the server binds
+//!     0.0.0.0 or sits behind NAT. Deployment: docs/ONLINE-SERVER.md.
 //! - `add-account NAME`: create an account in `--accounts FILE`, with the
 //!   password read from the first line of standard input (never from the
 //!   command line, where other users and shell history could see it). Stop
@@ -24,8 +30,12 @@ use paradise_server::login_tokens::{LoginTokenStore, MemoryLoginTokens};
 use paradise_server::lobby::password::Password;
 use paradise_server::capture;
 use paradise_server::hexdump::hexdump;
-use paradise_server::limits::ConnectionLimiter;
-use paradise_server::lobby::connection::{self, ConnectionLimits, Direction, Responder};
+use paradise_server::lobby::connection::{Closed, Direction};
+use paradise_server::lobby::service::{LobbyLog, LobbyStreamService};
+use paradise_server::signups::{SignupLimit, SignupPolicy};
+use paradise_server::serving::{spawn_plain_listener, ListenerLimits, StreamService, TimedStream};
+use paradise_server::tunnel::{self, ReloadingCertificate, TunnelRoutes};
+use paradise_server::qos::net::QosHttpService;
 use paradise_server::lobby::fields::{FieldLimits, Fields};
 use paradise_server::lobby::packet::Tag;
 use paradise_server::lobby::packet::Packet;
@@ -39,15 +49,16 @@ use paradise_server::throttle::{LoginThrottle, SystemClock, ThrottlePolicy};
 use std::net::UdpSocket;
 use paradise_server::random::OsEntropy;
 use paradise_server::relay::{Relay, RelayLimits};
-use std::net::{IpAddr, Ipv4Addr, TcpListener};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
-use std::thread;
 
 const USAGE: &str = "usage:
   paradise-server capture [--tcp PORT]... [--udp PORT]... [--bind ADDR] [--out DIR]
-  paradise-server serve [--bind ADDR] [--redirector-port PORT] [--lobby-port PORT] [--accounts FILE] [--login-tokens FILE] [--captures DIR] [--relay-dump DIR]
+  paradise-server serve [--bind ADDR] [--public-address ADDR] [--redirector-port PORT] [--lobby-port PORT]
+                        [--accounts FILE] [--login-tokens FILE] [--captures DIR] [--relay-dump DIR]
+                        [--tls-cert CHAIN.pem --tls-key KEY.pem [--tls-port PORT]]
   paradise-server add-account NAME [--accounts FILE]   (password on standard input)";
 
 /// Port the game's redirector host name is contacted on.
@@ -70,6 +81,8 @@ const SERVER_SEAT_USER_ID: u32 = 0x7fff_0000;
 const DEFAULT_ACCOUNTS: &str = "accounts.txt";
 /// Login token file used when `--login-tokens` is not given, beside the accounts.
 const DEFAULT_LOGIN_TOKENS: &str = "login-tokens.txt";
+/// The public TLS port: the port of EA's own (SSL) redirector.
+const DEFAULT_TLS_PORT: u16 = 21841;
 
 struct CaptureArgs {
     tcp: Vec<u16>,
@@ -90,6 +103,23 @@ struct ServeArgs {
     captures: PathBuf,
     /// Where to record relayed game traffic; off when `None`.
     relay_dump: Option<PathBuf>,
+    /// The address players reach the server at, when it differs from `bind`.
+    public_address: Option<Ipv4Addr>,
+    /// Public transport; `None` serves plain TCP for local development.
+    tls: Option<TlsArgs>,
+}
+
+struct TlsArgs {
+    chain: PathBuf,
+    key: PathBuf,
+    port: u16,
+}
+
+impl ServeArgs {
+    /// The address handed out to clients.
+    fn public_address(&self) -> Ipv4Addr {
+        self.public_address.unwrap_or(self.bind)
+    }
 }
 
 struct AddAccountArgs {
@@ -145,7 +175,10 @@ fn parse_serve_args(args: impl Iterator<Item = String>) -> Result<ServeArgs, Str
         login_tokens: None,
         captures: PathBuf::from("captures"),
         relay_dump: None,
+        public_address: None,
+        tls: None,
     };
+    let (mut tls_cert, mut tls_key, mut tls_port) = (None, None, DEFAULT_TLS_PORT);
     parse_flags(args, |flag, value| {
         match flag {
             "--bind" => parsed.bind = parse("IPv4 address", value)?,
@@ -155,12 +188,24 @@ fn parse_serve_args(args: impl Iterator<Item = String>) -> Result<ServeArgs, Str
             "--login-tokens" => parsed.login_tokens = Some(PathBuf::from(value)),
             "--captures" => parsed.captures = PathBuf::from(value),
             "--relay-dump" => parsed.relay_dump = Some(PathBuf::from(value)),
+            "--public-address" => parsed.public_address = Some(parse("IPv4 address", value)?),
+            "--tls-cert" => tls_cert = Some(PathBuf::from(value)),
+            "--tls-key" => tls_key = Some(PathBuf::from(value)),
+            "--tls-port" => tls_port = parse("port", value)?,
             _ => return Err(format!("unknown option '{flag}'")),
         }
         Ok(())
     })?;
-    if parsed.bind.is_unspecified() {
-        return Err("--bind needs the address clients reach, not 0.0.0.0: @dir hands it out".into());
+    parsed.tls = match (tls_cert, tls_key) {
+        (Some(chain), Some(key)) => Some(TlsArgs { chain, key, port: tls_port }),
+        (None, None) => None,
+        _ => return Err("--tls-cert and --tls-key go together".into()),
+    };
+    if parsed.public_address().is_unspecified() {
+        return Err("give --public-address: with --bind 0.0.0.0 the server does not know the address clients reach".into());
+    }
+    if parsed.tls.is_some() && parsed.relay_dump.is_some() {
+        return Err("--relay-dump records players' traffic: local development only, not with --tls-cert".into());
     }
     Ok(parsed)
 }
@@ -219,76 +264,91 @@ fn run_capture(args: CaptureArgs) -> std::io::Result<()> {
 /// Commands whose body holds a password; their values are never printed.
 const CARRIES_PASSWORD: [Tag; 3] = [Tag::new(b"acct"), Tag::new(b"auth"), Tag::new(b"pass")];
 
-/// Prints one lobby packet. Development only: rule 13 forbids full packet
-/// contents in the logs of a public server.
-fn print_packet(console: &Mutex<()>, name: &str, id: u64, direction: Direction, packet: &Packet) {
-    let _guard = console.lock().unwrap_or_else(|e| e.into_inner());
-    let arrow = if direction == Direction::In { "<-" } else { "->" };
-    println!("[{name} {id}] {arrow} {} code={} {} bytes", packet.command, packet.code, packet.body.len());
-    if CARRIES_PASSWORD.contains(&packet.command) {
-        // The password is only obfuscated, with a key this log also shows.
-        let names = Fields::parse(&packet.body, &FieldLimits::default())
-            .map(|fields| fields.keys().collect::<Vec<_>>().join(" "))
-            .unwrap_or_else(|e| format!("(unparsed: {e})"));
-        println!("  fields: {names} (values not logged)");
-    } else {
-        print!("{}", hexdump(&packet.body));
+/// Lobby log of the local development server: every packet, in full, except
+/// password fields. Rule 13 forbids it on a public server.
+struct PacketDump {
+    console: Arc<Mutex<()>>,
+}
+
+impl LobbyLog for PacketDump {
+    fn opened(&self, name: &str, id: u64, peer: SocketAddr) {
+        let _guard = self.console.lock().unwrap_or_else(|e| e.into_inner());
+        println!("[{name} {id}] connection from {peer}");
+    }
+
+    fn packet(&self, name: &str, id: u64, direction: Direction, packet: &Packet) {
+        let _guard = self.console.lock().unwrap_or_else(|e| e.into_inner());
+        let arrow = if direction == Direction::In { "<-" } else { "->" };
+        println!("[{name} {id}] {arrow} {} code={} {} bytes", packet.command, packet.code, packet.body.len());
+        if CARRIES_PASSWORD.contains(&packet.command) {
+            // The password is only obfuscated, with a key this log also shows.
+            let names = Fields::parse(&packet.body, &FieldLimits::default())
+                .map(|fields| fields.keys().collect::<Vec<_>>().join(" "))
+                .unwrap_or_else(|e| format!("(unparsed: {e})"));
+            println!("  fields: {names} (values not logged)");
+        } else {
+            print!("{}", hexdump(&packet.body));
+        }
+    }
+
+    fn closed(&self, name: &str, id: u64, _peer: SocketAddr, closed: &Closed) {
+        let _guard = self.console.lock().unwrap_or_else(|e| e.into_inner());
+        println!("[{name} {id}] {closed}");
     }
 }
 
-/// Accepts connections on `listener`, each served on its own thread by a
-/// responder from `new_responder`, with connection and packet limits.
-fn spawn_lobby_listener<R, F>(
-    name: &'static str,
-    listener: TcpListener,
-    new_responder: F,
+/// Lobby log of the public server (rule 13): connections, how they ended and
+/// the commands clients sent, never packet contents.
+struct EventLog {
     console: Arc<Mutex<()>>,
-) -> thread::JoinHandle<()>
-where
-    R: Responder + Send + 'static,
-    F: Fn(IpAddr) -> R + Send + 'static,
-{
-    let limiter = ConnectionLimiter::new(16);
-    let limits = ConnectionLimits::default();
-    thread::spawn(move || {
-        for (id, stream) in (1u64..).zip(listener.incoming()) {
-            let mut stream = match stream {
-                Ok(stream) => stream,
-                Err(e) => {
-                    eprintln!("[{name}] accept failed: {e}");
-                    continue;
-                }
-            };
-            let Some(slot) = limiter.claim() else {
-                eprintln!("[{name}] connection refused: limit of {} open connections", limiter.max());
-                continue;
-            };
-            let Ok(peer_address) = stream.peer_addr() else {
-                continue;
-            };
-            let mut responder = new_responder(peer_address.ip());
-            let console = Arc::clone(&console);
-            thread::spawn(move || {
-                let peer = peer_address.to_string();
-                println!("[{name} {id}] connection from {peer}");
-                let closed = connection::serve_tcp(&mut stream, &mut responder, &limits, &mut |direction, packet| {
-                    print_packet(&console, name, id, direction, packet)
-                });
-                println!("[{name} {id}] {closed}");
-                drop(slot);
-            });
+}
+
+impl LobbyLog for EventLog {
+    fn opened(&self, name: &str, id: u64, peer: SocketAddr) {
+        let _guard = self.console.lock().unwrap_or_else(|e| e.into_inner());
+        println!("[{name} {id}] connection from {peer}");
+    }
+
+    fn packet(&self, name: &str, id: u64, direction: Direction, packet: &Packet) {
+        if direction == Direction::In {
+            let _guard = self.console.lock().unwrap_or_else(|e| e.into_inner());
+            println!("[{name} {id}] <- {}", packet.command);
         }
-    })
+    }
+
+    fn closed(&self, name: &str, id: u64, peer: SocketAddr, closed: &Closed) {
+        let _guard = self.console.lock().unwrap_or_else(|e| e.into_inner());
+        println!("[{name} {id}] {peer}: {closed}");
+    }
+}
+
+/// Closes every connection: a port the game contacts that has no server yet.
+struct NotServed(&'static str);
+
+impl StreamService for NotServed {
+    fn serve(&self, _stream: &mut dyn TimedStream, peer: SocketAddr, id: u64) {
+        println!("[{} {id}] {peer}: not served yet, closed", self.0);
+    }
+}
+
+/// Open connections, in all and from one address, per listener.
+const MAX_CONNECTIONS: usize = 1024;
+/// A player has a redirector, lobby and QoS connection at most at once;
+/// a few players may share an address (NAT).
+const MAX_CONNECTIONS_PER_ADDRESS: usize = 16;
+
+fn listener_limits() -> ListenerLimits {
+    ListenerLimits::new(MAX_CONNECTIONS, MAX_CONNECTIONS_PER_ADDRESS)
 }
 
 fn run_serve(args: ServeArgs) -> std::io::Result<()> {
     warn_if_public(args.bind.into());
+    let public = args.public_address();
+    if public != args.bind {
+        println!("handing out {public} as the server's address");
+    }
     let console = Arc::new(Mutex::new(()));
-    let redirector_listener = TcpListener::bind((args.bind, args.redirector_port))?;
-    let lobby_listener = TcpListener::bind((args.bind, args.lobby_port))?;
-    println!("redirector listening tcp/{}:{}", args.bind, args.redirector_port);
-    println!("lobby listening tcp/{}:{}", args.bind, args.lobby_port);
-    let target = LobbyTarget { address: args.bind, port: args.lobby_port };
+    let target = LobbyTarget { address: public, port: args.lobby_port };
     let store = MemoryAccounts::open(OsEntropy, &args.accounts).map_err(std::io::Error::other)?;
     println!("{} accounts loaded from {}", store.len(), args.accounts.display());
     let accounts: Arc<dyn AccountStore> = Arc::new(store);
@@ -298,31 +358,25 @@ fn run_serve(args: ServeArgs) -> std::io::Result<()> {
     println!("{} login tokens loaded from {}", tokens.len(), tokens_path.display());
     let login_tokens: Arc<dyn LoginTokenStore> = Arc::new(tokens);
     let qos = Arc::new(QosService::new(
-        QosPorts { address: args.bind, probe: QOS_PROBE_PORT, firewall: QOS_FIREWALL_PORTS },
+        QosPorts { address: public, probe: QOS_PROBE_PORT, firewall: QOS_FIREWALL_PORTS },
         OsEntropy,
         SystemClock,
     ));
-    let qos_http = TcpListener::bind((args.bind, QOS_HTTP_PORT))?;
     let qos_probe = UdpSocket::bind((args.bind, QOS_PROBE_PORT))?;
     let qos_firewall = [UdpSocket::bind((args.bind, QOS_FIREWALL_PORTS[0]))?, UdpSocket::bind((args.bind, QOS_FIREWALL_PORTS[1]))?];
-    println!(
-        "qos listening tcp/{0}:{QOS_HTTP_PORT}, udp/{0}:{QOS_PROBE_PORT} and {1:?}",
-        args.bind, QOS_FIREWALL_PORTS
-    );
+    println!("qos listening udp/{}:{QOS_PROBE_PORT} and {:?}", args.bind, QOS_FIREWALL_PORTS);
     let qos_console = Arc::clone(&console);
     let qos_log: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(move |line: &str| {
         let _guard = qos_console.lock().unwrap_or_else(|e| e.into_inner());
         println!("[qos] {line}");
     });
     let [firewall_one, firewall_two] = qos_firewall;
-    let qos_workers = [
-        qos_net::spawn_http(qos_http, Arc::clone(&qos), Arc::clone(&qos_log)),
-        qos_net::spawn_probe_responder(qos_probe, Arc::clone(&qos), qos_log),
+    let mut workers = vec![
+        qos_net::spawn_probe_responder(qos_probe, Arc::clone(&qos), Arc::clone(&qos_log)),
         qos_net::spawn_firewall_listener(firewall_one, Arc::clone(&qos)),
-        qos_net::spawn_firewall_listener(firewall_two, qos),
+        qos_net::spawn_firewall_listener(firewall_two, Arc::clone(&qos)),
     ];
-    let buddy_log = capture::CaptureLog::new(&args.captures, capture::Limits::default())?;
-    let buddy_worker = capture::spawn_tcp(buddy_log, args.bind.into(), BUDDY_PORT)?;
+    let qos_http: Arc<dyn StreamService> = Arc::new(QosHttpService::new(qos, qos_log, args.tls.is_none()));
     let games = Arc::new(paradise_server::games::GameDirectory::default());
     let relay = Arc::new(Relay::new(Arc::clone(&games), RelayLimits::default()));
     let relay_socket = UdpSocket::bind((args.bind, RELAY_PORT))?;
@@ -335,7 +389,7 @@ fn run_serve(args: ServeArgs) -> std::io::Result<()> {
         }
         None => None,
     };
-    let relay_worker = paradise_server::relay::spawn(
+    workers.push(paradise_server::relay::spawn(
         relay_socket,
         Arc::clone(&relay),
         recording,
@@ -343,34 +397,63 @@ fn run_serve(args: ServeArgs) -> std::io::Result<()> {
             let _guard = relay_console.lock().unwrap_or_else(|e| e.into_inner());
             println!("[relay] {line}");
         }),
-    );
+    ));
     let services = LobbyServices {
         accounts,
         logins: Arc::new(LoginThrottle::new(ThrottlePolicy::default(), SystemClock)),
+        signups: Arc::new(SignupLimit::new(SignupPolicy::default(), SystemClock)),
         login_tokens,
         wall_clock,
-        buddy: BuddyTarget { address: args.bind, port: BUDDY_PORT },
+        buddy: BuddyTarget { address: public, port: BUDDY_PORT },
         settings: Arc::new(paradise_server::settings::MemorySettings::default()),
         games,
         relay,
         mailboxes: Arc::new(paradise_server::lobby::mailboxes::Mailboxes::default()),
-        server_seat: ServerSeat { user_id: SERVER_SEAT_USER_ID, address: args.bind },
+        server_seat: ServerSeat { user_id: SERVER_SEAT_USER_ID, address: public },
     };
-    let workers = [
-        spawn_lobby_listener(
-            "redirector",
-            redirector_listener,
-            move |_| Redirector::new(target, OsEntropy, FieldLimits::default()),
-            Arc::clone(&console),
-        ),
-        spawn_lobby_listener(
-            "lobby",
-            lobby_listener,
-            move |peer| LobbySession::new(OsEntropy, FieldLimits::default(), services.clone(), peer),
-            console,
-        ),
-    ];
-    for worker in workers.into_iter().chain(qos_workers).chain([buddy_worker, relay_worker]) {
+    let lobby_log: Arc<dyn LobbyLog> = match args.tls {
+        Some(_) => Arc::new(EventLog { console: Arc::clone(&console) }),
+        None => Arc::new(PacketDump { console: Arc::clone(&console) }),
+    };
+    let redirector: Arc<dyn StreamService> = Arc::new(LobbyStreamService::new(
+        "redirector",
+        Box::new(move |_| Box::new(Redirector::new(target, OsEntropy, FieldLimits::default()))),
+        Arc::clone(&lobby_log),
+    ));
+    let lobby: Arc<dyn StreamService> = Arc::new(LobbyStreamService::new(
+        "lobby",
+        Box::new(move |peer| Box::new(LobbySession::new(OsEntropy, FieldLimits::default(), services.clone(), peer))),
+        lobby_log,
+    ));
+    match &args.tls {
+        Some(tls) => {
+            let certificate = ReloadingCertificate::open(tls.chain.clone(), tls.key.clone()).map_err(std::io::Error::other)?;
+            let mut routes = TunnelRoutes::default();
+            routes
+                .add(args.redirector_port, redirector)
+                .add(args.lobby_port, lobby)
+                .add(QOS_HTTP_PORT, qos_http)
+                .add(BUDDY_PORT, Arc::new(NotServed("buddy")));
+            let listener = TcpListener::bind((args.bind, tls.port))?;
+            println!("TLS tunnel listening tcp/{}:{} (redirector, lobby, qos http)", args.bind, tls.port);
+            workers.push(tunnel::spawn(listener, tunnel::server_config(Arc::new(certificate)), routes, listener_limits()));
+        }
+        None => {
+            let plain = [
+                ("redirector", args.redirector_port, redirector),
+                ("lobby", args.lobby_port, lobby),
+                ("qos", QOS_HTTP_PORT, qos_http),
+            ];
+            for (name, port, service) in plain {
+                let listener = TcpListener::bind((args.bind, port))?;
+                println!("{name} listening tcp/{}:{port}", args.bind);
+                workers.push(spawn_plain_listener(name, listener, service, listener_limits()));
+            }
+            let buddy_log = capture::CaptureLog::new(&args.captures, capture::Limits::default())?;
+            workers.push(capture::spawn_tcp(buddy_log, args.bind.into(), BUDDY_PORT)?);
+        }
+    }
+    for worker in workers {
         let _ = worker.join();
     }
     Ok(())

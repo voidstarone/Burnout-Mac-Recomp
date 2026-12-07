@@ -1,0 +1,35 @@
+# Runs paradise-server on a Linux host. See docs/ONLINE-SERVER.md.
+#   cd server/deploy && docker compose up -d --build
+# Settings come from server/deploy/.env (copy .env.example).
+services:
+  paradise-server:
+    build: ..
+    image: paradise-server
+    restart: unless-stopped
+    # Host networking: the relay and QoS answer each player at the exact
+    # address and port its UDP came from, which Docker's port mapping can
+    # rewrite.
+    network_mode: host
+    volumes:
+      # accounts.txt, login-tokens.txt and tls/ (written by the certbot hook).
+      - ${DATA_DIR:-/srv/paradise}:/data
+    command:
+      - serve
+      - --bind
+      - 0.0.0.0
+      - --public-address
+      - ${PUBLIC_ADDRESS:?set PUBLIC_ADDRESS in .env}
+      - --accounts
+      - /data/accounts.txt
+      - --tls-cert
+      - /data/tls/fullchain.pem
+      - --tls-key
+      - /data/tls/privkey.pem
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"

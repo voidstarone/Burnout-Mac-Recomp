@@ -9,7 +9,11 @@
  * With PORT_ONLINE_SERVER set to a loopback or private-network IPv4 address,
  * the package is a development transport for the project's own server
  * (server/), which every EA host name resolves to (runtime/port_online.c).
- * Any other server address is refused (docs/ONLINE-SECURITY.md, rule 2).
+ * Any other server address is refused (docs/ONLINE-SECURITY.md, rule 2)
+ * unless the front end's TLS tunnel is running (PORT_ONLINE_TUNNEL), which
+ * carries every connection to the server inside TLS 1.3 (port_online.h).
+ * Observed so far the game only acquires credentials here and never builds a
+ * context: its connections use ProtoSSL, which the port takes over.
  * It is deliberately not TLS:
  *   - the handshake completes at once, without any message on the wire;
  *   - records carry the plaintext unchanged (stream header and trailer are
@@ -86,11 +90,11 @@ static void set_buffer(uint32_t va, uint32_t size, uint32_t type, uint32_t data)
 /* (pszPrincipal, pszPackage, fCredentialUse, pvLogonId, pAuthData, pGetKeyFn, pvGetKeyArgument, phCredential, ptsExpiry) */
 static int sspi_acquire_credentials_handle_a(const uint32_t *a, uint32_t *r) {
     const char *package = GA(1) ? (const char *)G(GA(1)) : "";
-    if (!port_online_plaintext_allowed()) {
+    if (!port_online_transport_available()) {
         static int noted;
         if (!noted++) {
             if (port_online_server())
-                fprintf(stderr, "PORT_NOTE Secur32!AcquireCredentialsHandleA: PORT_ONLINE_SERVER '%s' is not a loopback or private IPv4 address; the unencrypted development transport is refused (docs/ONLINE-SECURITY.md) -> SEC_E_SECPKG_NOT_FOUND\n", port_online_server());
+                fprintf(stderr, "PORT_NOTE Secur32!AcquireCredentialsHandleA: PORT_ONLINE_SERVER '%s' is not a loopback or private IPv4 address and there is no TLS tunnel (PORT_ONLINE_TUNNEL); the unencrypted development transport is refused (docs/ONLINE-SECURITY.md) -> SEC_E_SECPKG_NOT_FOUND\n", port_online_server());
             else
                 fprintf(stderr, "PORT_NOTE Secur32!AcquireCredentialsHandleA(package='%s'): no SSP on this platform -> SEC_E_SECPKG_NOT_FOUND\n", package);
         }

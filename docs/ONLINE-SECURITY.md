@@ -61,18 +61,24 @@ Security therefore comes from what the **server** decides and checks.
 
 ### Transport
 
-1. **TLS on every connection that leaves the machine.** The secur32 provider in the runtime will be
-   real TLS 1.3 (rustls) with standard certificate verification: the certificate must chain to a
-   trusted root (the Mozilla root set bundled with the port, `webpki-roots`) and match the
-   configured host name, as a browser checks it. A Let's Encrypt certificate works and renews
-   without a port update. Pinning was considered and dropped: a pinned certificate or key breaks
-   every player at renewal unless the key is reused.
-2. The current **plaintext development transport** is refused unless `PORT_ONLINE_SERVER` is a
+1. **TLS on every connection that leaves the machine.** Every TCP connection to a public server
+   goes through the front end's TLS proxy: TLS 1.3 only, from the platform's own TLS stack
+   (Network.framework on macOS, `macos/mac_tunnel.m`), with standard certificate verification:
+   the certificate must chain to a root in the system trust store and match the configured host
+   name, as a browser checks it. The server end is rustls, TLS 1.3 only (`server/src/tunnel/`).
+   A Let's Encrypt certificate works and renews without a port update or a server restart.
+   Pinning was considered and dropped: a pinned certificate or key breaks every player at renewal
+   unless the key is reused. `PORT_ONLINE_CA` replaces the trust store with one given root, for
+   test servers; the host name is still checked.
+2. The **plaintext development transport** is refused unless `PORT_ONLINE_SERVER` is a
    loopback or private-network IP literal (127/8, 10/8, 172.16/12, 192.168/16). It cannot be pointed
-   at a public host by accident.
+   at a public host by accident. Any other server is reached only through the TLS proxy; without
+   it the runtime refuses the connection. `PORT_ONLINE_TLS=1` uses the proxy for a local server
+   too.
 3. The game's SSL 3.0/RC4 never leaves the machine. Its ProtoSSL connection, and the lobby
    connection to the lobby server proper, are taken over inside the port and carried by the
-   runtime's own TLS 1.3 connection to the server. The server never speaks SSL 3.0 and never
+   front end's TLS 1.3 connection to the server (one per game connection, a 6-byte header inside
+   TLS naming the service). The server never speaks SSL 3.0 and never
    answers `@tic`, so the game's RC4 packet cipher stays off.
 4. UPnP port mapping is disabled in the port: the relay (next rule) makes open router ports
    unnecessary, and the game should not change the player's router.
@@ -138,9 +144,11 @@ Security therefore comes from what the **server** decides and checks.
 | Plaintext transport restricted to loopback/private addresses (2) | done |
 | Capture server binds to loopback, size and connection limits (11, 12) | done |
 | `forbid(unsafe_code)` (9) | done |
-| Real TLS provider, standard certificate verification (1) | to do, before any public server |
-| ProtoSSL takeover, game side: `ProtoSSLConnect` (0x00868A40) gets iSecure = 0 for our server (3) | done (local development transport only) |
-| ProtoSSL takeover, runtime side: TLS 1.3 tunnel (rustls) to the public server (1, 3) | to do, before any public server |
+| TLS 1.3 tunnel, standard certificate verification (1, 3): macOS proxy (Network.framework), server (rustls, certificate reload) | done; Android proxy to do |
+| ProtoSSL takeover, game side: `ProtoSSLConnect` (0x00868A40) gets iSecure = 0 for our server (3) | done (development transport and TLS tunnel) |
+| Connections per address, in total (11) | done (16 per address, 1024 in all) |
+| Sign-ups per address and in total (11) | done (3 per address per day, 1000 per day) |
+| Public server log without packet contents (13) | done (`serve --tls-cert`: command names only) |
 | UPnP disabled (4) | to do |
 | Machine ID from a random UUID node, not the MAC address | done |
 | Lobby framing and `KEY=value` parser: size limits, strict grammar, fuzzed (10) | done (`server/src/lobby`, `server/fuzz`) |
@@ -150,6 +158,6 @@ Security therefore comes from what the **server** decides and checks.
 | Persistent account storage | done (file, Argon2id hashes and user IDs, mode 0600) |
 | Per-user settings (`usld`/`ussv`): form and size checked (10) | done, in memory only (lost on restart) |
 | Lobby keep-alive (`~png`), idle timeout, packets per minute (11) | done |
-| Relay (5): virtual addresses, per-connection ticket, same-game only, rate limit, fuzzed | built (development transport, unencrypted); not yet tested with two players |
+| Relay (5): virtual addresses, per-connection ticket, same-game only, rate limit, fuzzed | built (plain UDP, ticket from the TLS lobby connection); two-player peer link not up yet |
 | Game directory, join/leave updates between players | done (`server/src/games.rs`, `lobby/mailboxes.rs`) |
 | Sessions, result checks (7, 13–20) | to do, built in with each server component |

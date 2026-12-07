@@ -189,10 +189,17 @@ flag and the saved token's length (never its text).
 Debug aid: `PORT_WATCH_GAME=1` prints the lobby game manager's state
 (+0x27B8) once a `+mgm` arrived.
 
+## Public server: TLS tunnel (2026-12-07)
+
+`serve --tls-cert … --tls-key … --public-address …` serves every TCP service
+behind one TLS 1.3 port (21841); the macOS front end runs the matching proxy
+when `PORT_ONLINE_SERVER` is a host name. Deployment, ports and the smoke
+test: [ONLINE-SERVER.md](ONLINE-SERVER.md). Test a TLS server on a LAN with
+`PORT_ONLINE_TLS=1 PORT_ONLINE_CA=<root.pem>`.
+
 Not finished: Road Rules and stats are answered but not stored (needs the
-plausibility checks of rule 15); settings are lost when the server restarts; TLS 1.3 tunnel
-(needed before any public server); `burnout.ratbum.com` is not pointed
-anywhere yet.
+plausibility checks of rule 15); settings are lost when the server restarts;
+the Android front end has no TLS proxy or server setting yet.
 
 Tools: disassembly with `llvm-objdump -d` of `BurnoutParadise.exe`
 (Steam 1.1.0.0) and a small PE address helper; build with

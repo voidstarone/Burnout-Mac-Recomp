@@ -25,6 +25,8 @@ __pycache__/
 *.keystore
 *.jks
 *.pem
+# Test-only certificate and key of the server's TLS tests, not used anywhere else
+!server/src/tunnel/test-*.pem
 *.key
 *.pk8
 *.log

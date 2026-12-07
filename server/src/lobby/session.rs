@@ -51,6 +51,8 @@ const MAX_AUTH_ATTEMPTS: u32 = 5;
 pub struct LobbyServices {
     pub accounts: Arc<dyn AccountStore>,
     pub logins: Arc<LoginThrottle>,
+    /// New accounts per address and in total (rule 11).
+    pub signups: Arc<crate::signups::SignupLimit>,
     /// "Remember me" tokens, issued with every login (rule 7).
     pub login_tokens: Arc<dyn LoginTokenStore>,
     /// Calendar time, for token expiry.
@@ -239,8 +241,15 @@ impl<E: Entropy> LobbySession<E> {
         let reply = match (AccountName::parse(&request.name), password::decode(&key, &request.encoded_password)) {
             (_, Err(_)) => AcctReply::BadPassword,
             (Err(_), _) => AcctReply::BadName,
+            (Ok(_), Ok(_)) if !self.services.signups.allows(self.peer) => {
+                eprintln!("security: sign-up refused, limit reached: {}", self.peer);
+                return Err(reject(&"sign-up limit reached"));
+            }
             (Ok(name), Ok(password)) => match self.services.accounts.create(&name, &password) {
-                Ok(_) => AcctReply::Created { name: name.as_str().to_owned() },
+                Ok(_) => {
+                    self.services.signups.record(self.peer);
+                    AcctReply::Created { name: name.as_str().to_owned() }
+                }
                 Err(AccountError::NameTaken) => AcctReply::NameTaken,
                 Err(error @ AccountError::Internal(_)) => return Err(reject(&error)),
             },
@@ -531,6 +540,7 @@ mod tests {
         LobbyServices {
             accounts,
             logins: Arc::new(logins),
+            signups: Arc::new(crate::signups::SignupLimit::new(Default::default(), SystemClock)),
             login_tokens: Arc::new(crate::login_tokens::MemoryLoginTokens::new(FixedEntropy(0x5c))),
             wall_clock: Arc::new(FixedWallClock),
             buddy: BuddyTarget { address: std::net::Ipv4Addr::LOCALHOST, port: 13505 },

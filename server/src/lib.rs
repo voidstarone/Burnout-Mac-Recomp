@@ -17,5 +17,8 @@ pub mod qos;
 pub mod random;
 pub mod relay;
 pub mod relay_recording;
+pub mod serving;
 pub mod settings;
+pub mod signups;
 pub mod throttle;
+pub mod tunnel;
