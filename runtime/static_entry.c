@@ -1291,8 +1291,39 @@ int ub_machine_yield(void) {
     return 0;
 }
 
+/* PORT_HOOK_VAS=<va>[,<va>...] (debugging, at most 32): the JIT calls
+ * recomp_hook before each listed guest instruction (registers flushed),
+ * which prints PORT_HOOK with the registers and the first dwords at eax,
+ * esi and PORT_HOOK_MEM=<va> if set. Hooks change the JIT cache key, so a hooked run compiles afresh. */
+static uint32_t g_hook_vas[32];
+static uint32_t g_hook_count;
+static void hook_vas_from_env(void) {
+    const char *list = getenv("PORT_HOOK_VAS");
+    for (const char *p = list; p && *p && g_hook_count < 32; ) {
+        char *end; unsigned long v = strtoul(p, &end, 16);
+        if (end == p) break;
+        if (v) g_hook_vas[g_hook_count++] = (uint32_t)v;
+        p = *end ? end + 1 : end;
+    }
+    if (g_hook_count) fprintf(stderr, "PORT_HOOK %u address(es) hooked\n", g_hook_count);
+}
+static void hook_words(const char *name, uint32_t va) {
+    fprintf(stderr, " [%s]", name);
+    for (uint32_t i = 0; i < 6; i++) {
+        uint32_t v;
+        if (va < 0x10000u || gm_read(g_mem, va + i * 4, &v, 4) != GM_OK) { fprintf(stderr, " ?"); break; }
+        fprintf(stderr, " %08X", v);
+    }
+}
 void recomp_hook(uint32_t va) {
-    (void)va;
+    fprintf(stderr, "PORT_HOOK 0x%08X eax=%08X ebx=%08X ecx=%08X edx=%08X esi=%08X edi=%08X ebp=%08X esp=%08X",
+            va, g_eax, g_ebx, g_ecx, g_edx, g_esi, g_edi, g_ebp, g_esp);
+    hook_words("eax", g_eax);
+    hook_words("esi", g_esi);
+    static int mem_read; static uint32_t mem_va;
+    if (!mem_read) { const char *m = getenv("PORT_HOOK_MEM"); mem_va = m ? (uint32_t)strtoul(m, NULL, 16) : 0; mem_read = 1; }
+    if (mem_va) hook_words("mem", mem_va);
+    fprintf(stderr, "\n");
 }
 
 void ub_jit_fatal_unresolved(uint32_t va, uint32_t from) {
@@ -1678,10 +1709,45 @@ static void diag_dump(int sig) {
     if (write(2, line, (size_t)n) < 0) { }
     if (sig == SIGUSR1) st_signal_others(SIGUSR2);   /* every other running guest thread, and the main thread */
 }
+/* PORT_HOST_FAULT=1 (debugging): a SIGSEGV/SIGBUS in host code (JIT output
+ * or the runtime) prints PORT_HOST_FAULT with the fault address, the guest
+ * function whose compiled code faulted (ub_jit_guest_func_at) and the guest
+ * registers as last flushed, plus the dispatch events when PORT_WATCH_RET is
+ * set; then the default action runs (crash report as before). */
+#if defined(PORT_LAZY_JIT) && defined(__APPLE__) && defined(__aarch64__)
+#include <sys/ucontext.h>
+extern uint32_t ub_jit_guest_func_at(size_t host_pc, uint32_t *offset);
+extern void ub_jit_watch_dump_events(void);
+static void host_fault(int sig, siginfo_t *info, void *context) {
+    ucontext_t *uc = context;
+    uint64_t pc = uc->uc_mcontext->__ss.__pc, lr = uc->uc_mcontext->__ss.__lr;
+    uint32_t pc_off = 0, lr_off = 0;
+    uint32_t pc_func = ub_jit_guest_func_at((size_t)pc, &pc_off), lr_func = ub_jit_guest_func_at((size_t)lr, &lr_off);
+    fprintf(stderr, "PORT_HOST_FAULT sig=%d addr=%p pc=0x%llx (guest func 0x%08X +0x%X) lr=0x%llx (guest func 0x%08X +0x%X)\n",
+            sig, info->si_addr, (unsigned long long)pc, pc_func, pc_off, (unsigned long long)lr, lr_func, lr_off);
+    fprintf(stderr, "PORT_HOST_FAULT guest cur_func=0x%08X esp=0x%08X eax=%08X ebx=%08X ecx=%08X edx=%08X esi=%08X edi=%08X ebp=%08X\n",
+            g_cur_func, g_esp, g_eax, g_ebx, g_ecx, g_edx, g_esi, g_edi, g_ebp);
+    fprintf(stderr, "PORT_HOST_FAULT x0-x7:");
+    for (int i = 0; i < 8; i++) fprintf(stderr, " %llx", (unsigned long long)uc->uc_mcontext->__ss.__x[i]);
+    fprintf(stderr, "\n");
+    ub_jit_watch_dump_events();
+    fflush(stderr);
+    signal(sig, SIG_DFL);   /* returning re-runs the instruction: default crash */
+}
+static void host_fault_install(void) {
+    if (!getenv("PORT_HOST_FAULT")) return;
+    struct sigaction sa; memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = host_fault; sa.sa_flags = SA_SIGINFO;
+    sigaction(SIGSEGV, &sa, NULL); sigaction(SIGBUS, &sa, NULL);
+}
+#else
+static void host_fault_install(void) { }
+#endif
 static void diag_install(void) {
     struct sigaction sa; memset(&sa, 0, sizeof sa);
     sa.sa_handler = diag_dump; sa.sa_flags = SA_RESTART;
     sigaction(SIGUSR1, &sa, NULL); sigaction(SIGUSR2, &sa, NULL);
+    host_fault_install();
 }
 
 /* Debugger hook (port_debug_hit): PORT_FIND_HEX, PORT_WATCH_ONLINE_UI. */
@@ -1935,11 +2001,14 @@ static void *game_watch_thread(void *arg) {
  * (DirtySock CommUDP-like, update 0x008647C0). Every link record is on the
  * list at [0x010F80B4], next at +0x84. Prints on change: +0x9C state (2
  * connecting, 4 open, 5 INIT with another session id), +0xA0 session id,
- * +0xA4/+0xA8 own/peer name hashes, +0x88 socket, +0x8C peer sockaddr, and
- * +0xF4/+0xF8 last send/receive times. */
+ * +0xA4/+0xA8 own/peer name hashes, +0x88 socket, +0x8C peer sockaddr,
+ * +0xF4/+0xF8 last send/receive times, and the receive ring: +0xAC entry
+ * size, +0xB0 ring size, +0xB4 write and +0xB8 read offsets (the link's
+ * Recv, 0x865BB0, advances read; a full ring drops data unacknowledged,
+ * 0x864520), +0xC0 next reliable seq expected, +0xC4 next unreliable. */
 static void *comm_watch_thread(void *arg) {
     (void)arg;
-    enum { kMax = 16, kWords = 10 };
+    enum { kMax = 16, kWords = 16 };
     uint32_t links[kMax], last[kMax][kWords];
     memset(last, 0xff, sizeof last);
     for (;;) {
@@ -1951,12 +2020,15 @@ static void *comm_watch_thread(void *arg) {
             uint32_t l = links[i];
             uint32_t now[kWords] = { l, qos_rd(l + 0x9cu), qos_rd(l + 0xa0u), qos_rd(l + 0xa4u), qos_rd(l + 0xa8u),
                                      qos_rd(l + 0x88u), qos_rd(l + 0x8cu), qos_rd(l + 0x90u),
-                                     qos_rd(l + 0xf4u) / 1000u, qos_rd(l + 0xf8u) / 1000u };
+                                     qos_rd(l + 0xf4u) / 1000u, qos_rd(l + 0xf8u) / 1000u,
+                                     qos_rd(l + 0xacu), qos_rd(l + 0xb0u), qos_rd(l + 0xb4u), qos_rd(l + 0xb8u),
+                                     qos_rd(l + 0xc0u), qos_rd(l + 0xc4u) };
             if (memcmp(now, last[i], sizeof now)) {
                 const uint8_t *peer = g_flat + l + 0x8cu;
-                fprintf(stderr, "PORT_COMM link 0x%08X state=%u session=%08X own=%08X peer=%08X socket=0x%X peer_addr=%u.%u.%u.%u:%u sent_s=%u recv_s=%u\n",
+                fprintf(stderr, "PORT_COMM link 0x%08X state=%u session=%08X own=%08X peer=%08X socket=0x%X peer_addr=%u.%u.%u.%u:%u sent_s=%u recv_s=%u"
+                        " ring elem=%u size=%u write=%u read=%u expect_seq=0x%X expect_unrel=0x%X\n",
                         l, now[1], now[2], now[3], now[4], now[5], peer[4], peer[5], peer[6], peer[7],
-                        (unsigned)peer[2] << 8 | peer[3], now[8], now[9]);
+                        (unsigned)peer[2] << 8 | peer[3], now[8], now[9], now[10], now[11], now[12], now[13], now[14], now[15]);
                 memcpy(last[i], now, sizeof now);
             }
         }
@@ -2828,9 +2900,10 @@ static int setup_process(const char *game_root, const char *user_root,
         if (env_jc && *env_jc) snprintf(jcache, sizeof jcache, "%s", env_jc);
         else snprintf(jcache, sizeof jcache, "%s/jit_cache", user_root);
         mkdir(jcache, 0755);
+        hook_vas_from_env();
         ub_jit_init(jcache, IMAGE_BASE, g_flat + IMAGE_BASE, g_image_size,
                     g_ub_override_vas, (uint32_t)(sizeof(g_ub_override_vas) / sizeof(g_ub_override_vas[0])),
-                    NULL, 0);
+                    g_hook_count ? g_hook_vas : NULL, g_hook_count);
     }
 #else
     g_flag_k = FK_NONE;

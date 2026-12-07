@@ -78,6 +78,27 @@ impl CodeTable {
         self.fallback.lock().unwrap().get(&target).copied()
     }
 
+    /// The entry with the highest code address at or below `host_pc`, as
+    /// (guest VA, code address). Slow (scans every slot); for crash reports.
+    /// Never blocks: the overflow map is skipped when it is locked.
+    pub fn nearest_below(&self, host_pc: usize) -> Option<(u32, usize)> {
+        let mut best: Option<(u32, usize)> = None;
+        let mut consider = |target: u32, p: usize| {
+            if target != 0 && p != 0 && p <= host_pc && best.map_or(true, |(_, b)| p > b) {
+                best = Some((target, p));
+            }
+        };
+        for slot in self.slots.iter() {
+            consider(slot.target.load(Ordering::Relaxed), slot.fn_ptr.load(Ordering::Acquire) as usize);
+        }
+        if let Ok(map) = self.fallback.try_lock() {
+            for (&t, &f) in map.iter() {
+                consider(t, f as usize);
+            }
+        }
+        best
+    }
+
     pub fn insert(&self, target: u32, func: TmJitFn) {
         if target == 0 {
             return;

@@ -13,6 +13,7 @@ pub mod lower;
 pub mod lower_fp;
 pub mod mmx;
 pub mod sha256;
+pub mod watch;
 #[cfg(test)]
 mod test_host;
 pub mod x87;
@@ -285,8 +286,33 @@ impl JitEngine {
         Some(func)
     }
 
+    /// Runs one compiled function body, telling the return-slot watch
+    /// (`watch.rs`, off by default) when it starts and ends.
+    #[inline(always)]
+    unsafe fn run_compiled(f: TmJitFn, cpu: *mut RecompCpu, mem_base: usize, va: u32) -> u32 {
+        watch::event(cpu, mem_base, watch::Event::Enter, va, 0);
+        let next = f(cpu, mem_base);
+        watch::event(cpu, mem_base, watch::Event::Return, va, next);
+        next
+    }
+
     #[inline(always)]
     unsafe fn run_loop(
+        &self,
+        cpu: *mut RecompCpu,
+        mem_base: usize,
+        target_va: u32,
+        expected_ret: u32,
+        esp_limit: u32,
+        first_unwrapped: bool,
+    ) -> i32 {
+        let r = self.run_loop_inner(cpu, mem_base, target_va, expected_ret, esp_limit, first_unwrapped);
+        watch::event(cpu, mem_base, watch::Event::Exit, target_va, expected_ret);
+        r
+    }
+
+    #[inline(always)]
+    unsafe fn run_loop_inner(
         &self,
         cpu: *mut RecompCpu,
         mem_base: usize,
@@ -307,7 +333,7 @@ impl JitEngine {
                 unwrap_once = false;
                 if let Some(f) = self.find_or_compile(va, true) {
                     (*cpu).c_cur_func = va;
-                    va = f(cpu, mem_base);
+                    va = Self::run_compiled(f, cpu, mem_base, va);
                     continue;
                 }
                 ub_jit_fatal_unresolved(va, (*cpu).c_cur_func);
@@ -318,7 +344,7 @@ impl JitEngine {
             if va < 0x1000_0000 {
                 if let Some(f) = self.main_table.get(va) {
                     (*cpu).c_cur_func = va;
-                    va = f(cpu, mem_base);
+                    va = Self::run_compiled(f, cpu, mem_base, va);
                     continue;
                 }
             } else if va < 0x6000_0000 {
@@ -329,7 +355,7 @@ impl JitEngine {
                             let f = entry.func;
                             drop(map);
                             (*cpu).c_cur_func = va;
-                            va = f(cpu, mem_base);
+                            va = Self::run_compiled(f, cpu, mem_base, va);
                             continue;
                         }
                     }
@@ -340,6 +366,7 @@ impl JitEngine {
             let mut next_va: u32 = 0;
             let mut abandoned: i32 = 0;
             if ub_jit_try_host(va, expected_ret, &mut next_va, &mut abandoned) != 0 {
+                watch::event(cpu, mem_base, watch::Event::Host, va, next_va);
                 va = next_va;
                 if abandoned != 0 && esp_limit != 0 {
                     return 1;
@@ -351,14 +378,14 @@ impl JitEngine {
             let is_ov = self.is_override(va);
             if let Some(f) = self.find_or_compile(va, is_ov) {
                 (*cpu).c_cur_func = va;
-                va = f(cpu, mem_base);
+                va = Self::run_compiled(f, cpu, mem_base, va);
                 continue;
             }
 
             // Dynamic heap code (Burnout AEMS sound banks loaded into guest heap at runtime).
             if let Some(f) = self.find_or_compile_dyn(va, mem_base) {
                 (*cpu).c_cur_func = va;
-                va = f(cpu, mem_base);
+                va = Self::run_compiled(f, cpu, mem_base, va);
                 continue;
             }
 
@@ -516,6 +543,39 @@ pub unsafe extern "C" fn ub_jit_run_unwrapped(
     expected_ret: u32,
 ) {
     engine().run_loop(cpu, mem_base, target_va, expected_ret, 0, true);
+}
+
+/// Crash reports: the guest function whose compiled code contains `host_pc`
+/// (0 if none), with the host offset into that code in `*offset`. Only
+/// meaningful when `host_pc` lies in the JIT arena; does not block.
+#[no_mangle]
+pub unsafe extern "C" fn ub_jit_guest_func_at(host_pc: usize, offset: *mut u32) -> u32 {
+    let eng = engine();
+    let mut best = eng.main_table.nearest_below(host_pc);
+    for cand in [eng.unwrapped_table.nearest_below(host_pc)] {
+        if let Some((t, p)) = cand {
+            if best.map_or(true, |(_, b)| p > b) {
+                best = Some((t, p));
+            }
+        }
+    }
+    if let Ok(map) = eng.dyn_table.try_read() {
+        for (&t, e) in map.iter() {
+            let p = e.func as usize;
+            if p <= host_pc && best.map_or(true, |(_, b)| p > b) {
+                best = Some((t, p));
+            }
+        }
+    }
+    match best {
+        Some((t, p)) if host_pc - p < 0x10_0000 => {
+            if !offset.is_null() {
+                *offset = (host_pc - p) as u32;
+            }
+            t
+        }
+        _ => 0,
+    }
 }
 
 #[no_mangle]
