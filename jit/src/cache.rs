@@ -19,6 +19,24 @@ pub const FLAG_EH_BODY: u32 = 1;
 pub struct DiskCache {
     path: PathBuf,
     writer: Mutex<Option<File>>,
+    /// Holds the exclusive `flock` that makes this process the file's only
+    /// writer; released when the process ends.
+    _owner_lock: Option<File>,
+}
+
+/// Takes the cache file's exclusive lock without waiting. A second process
+/// started on the same user folder (two game copies, a test run) would
+/// otherwise append at its own idea of the file end and overwrite records
+/// the first one wrote, leaving code of one function inside another's
+/// record: a crash in every later run that loads it.
+fn take_owner_lock(path: &PathBuf) -> Option<File> {
+    use std::os::unix::io::AsRawFd;
+    let f = OpenOptions::new().read(true).write(true).create(true).open(path).ok()?;
+    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+        Some(f)
+    } else {
+        None
+    }
 }
 
 impl DiskCache {
@@ -46,6 +64,7 @@ impl DiskCache {
         };
         let path = dir.join(format!("ubjit-v{CACHE_VERSION}-{arch}-{pe_sha16}.bin"));
 
+        let owner_lock = take_owner_lock(&path);
         let mut loaded = 0u64;
         let mut valid_len = 0u64;
         let mut header_ok = false;
@@ -105,8 +124,12 @@ impl DiskCache {
             }
         }
 
-        let writer = if header_ok {
-            let mut f = OpenOptions::new().read(true).write(true).open(&path).ok();
+        let writer = if owner_lock.is_none() {
+            eprintln!("ub_jit_cache {} is in use by another process: loaded, not extended", path.display());
+            None
+        } else if header_ok {
+            // Append mode as well: every record lands at the real end of the file.
+            let mut f = OpenOptions::new().read(true).append(true).open(&path).ok();
             if let Some(ref mut file) = f {
                 let _ = file.set_len(valid_len);
                 let _ = file.seek(SeekFrom::End(0));
@@ -143,6 +166,7 @@ impl DiskCache {
             Some(Self {
                 path,
                 writer: Mutex::new(writer),
+                _owner_lock: owner_lock,
             }),
             loaded,
         )
@@ -191,5 +215,28 @@ impl DiskCache {
 
     pub fn path(&self) -> &PathBuf {
         &self.path
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn second_opener_does_not_write() {
+        let dir = std::env::temp_dir().join(format!("ubjit-lock-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let d = dir.to_str().unwrap();
+        let (arena, main, eh) = (WxArena::new(), CodeTable::new(), CodeTable::new());
+        let (first, _) = DiskCache::open_and_load(d, "test", 0x1000, &arena, &main, &eh);
+        let (second, _) = DiskCache::open_and_load(d, "test", 0x1000, &arena, &main, &eh);
+        let (first, second) = (first.unwrap(), second.unwrap());
+        assert!(first.writer.lock().unwrap().is_some());
+        assert!(second.writer.lock().unwrap().is_none());
+        drop(first);
+        drop(second);
+        let (third, _) = DiskCache::open_and_load(d, "test", 0x1000, &arena, &main, &eh);
+        assert!(third.unwrap().writer.lock().unwrap().is_some(), "lock released with its owner");
+        let _ = fs::remove_dir_all(&dir);
     }
 }
