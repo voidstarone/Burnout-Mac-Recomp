@@ -545,8 +545,11 @@ void drawlog(IDirect3DDevice9 *device, const char *method, const uint32_t *a) {
     IDirect3DVertexShader9 *vs = nullptr; IDirect3DPixelShader9 *ps = nullptr;
     device->GetVertexShader(&vs); device->GetPixelShader(&ps);
     std::vector<uint32_t> vcode = code_of(vs), pcode = code_of(ps);
-    n += snprintf(line + n, sizeof line - n, "DRAW f%lld #%u %s prims=%u rt=%ux%u/%u vs=%08x ps=%08x tex=", d.frame, d.draw, method,
-                  (unsigned)(!strcmp(method, "DrawIndexedPrimitive") ? a[6] : a[3]), (unsigned)rd.Width, (unsigned)rd.Height, (unsigned)rd.Format,
+    const bool indexed = !strcmp(method, "DrawIndexedPrimitive");
+    n += snprintf(line + n, sizeof line - n, "DRAW f%lld #%u %s type=%u ", d.frame, d.draw, method, (unsigned)a[1]);
+    if (indexed) n += snprintf(line + n, sizeof line - n, "base=%d min=%u verts=%u start=%u ", (int)a[2], (unsigned)a[3], (unsigned)a[4], (unsigned)a[5]);
+    n += snprintf(line + n, sizeof line - n, "prims=%u rt=%ux%u/%u vs=%08x ps=%08x tex=",
+                  (unsigned)(indexed ? a[6] : a[3]), (unsigned)rd.Width, (unsigned)rd.Height, (unsigned)rd.Format,
                   (unsigned)(fnv64(vcode.data(), vcode.size() * 4) >> 32), (unsigned)(fnv64(pcode.data(), pcode.size() * 4) >> 32));
     IDirect3DBaseTexture9 *bound[8] = {};
     for (unsigned s = 0; s < 8; s++) {
@@ -594,6 +597,12 @@ void drawlog(IDirect3DDevice9 *device, const char *method, const uint32_t *a) {
                     fprintf(stderr, "DRAWC #%u %s s%u %s\n", d.draw, which ? "ps" : "vs", e.index, e.name.c_str());
                 }
             }
+        if (hit) {   // raw vertex shader constants, also those the constant table does not name
+            float v[16 * 4] = {};
+            device->GetVertexShaderConstantF(0, v, 16);
+            for (unsigned r = 0; r < 16; r++)
+                fprintf(stderr, "DRAWR #%u vs c%u = %g %g %g %g\n", d.draw, r, v[r * 4], v[r * 4 + 1], v[r * 4 + 2], v[r * 4 + 3]);
+        }
         if (hit) {   // vertex layout and the first vertices of stream 0
             IDirect3DVertexDeclaration9 *decl = nullptr;
             if (SUCCEEDED(device->GetVertexDeclaration(&decl)) && decl) {
@@ -1336,6 +1345,11 @@ extern "C" int d3d9t_call(uint32_t trap, const uint32_t *args, uint32_t *eax) {
     if (g_drawlog.frame >= 0 && (long long)g_frames.frames == g_drawlog.frame && iface == IF_IDirect3DDevice9 && !strncmp(method.name, "Draw", 4)) {
         IDirect3DDevice9 *device = (IDirect3DDevice9 *)host_of(args[0]);
         if (device) drawlog(device, method.name, args);
+    }
+    if (g_drawlog.frame >= 0 && (long long)g_frames.frames == g_drawlog.frame && iface == IF_IDirect3DDevice9 && !strcmp(method.name, "SetVertexShaderConstantF") && args[2]) {
+        const float *f = (const float *)(g_base + args[2]);
+        LOGF("VSCONST before #%u start=%u count=%u src=%08X data: %g %g %g %g | %g %g %g %g", g_drawlog.draw, args[1], args[3], args[2],
+             f[0], f[1], f[2], f[3], args[3] > 1 ? f[4] : 0.f, args[3] > 1 ? f[5] : 0.f, args[3] > 1 ? f[6] : 0.f, args[3] > 1 ? f[7] : 0.f);
     }
     if (g_trace)
         fprintf(stderr, "D3D9 #%llu %s::%s(%08X, %08X, %08X, %08X, %08X, %08X) -> 0x%08X%s\n", (unsigned long long)number,

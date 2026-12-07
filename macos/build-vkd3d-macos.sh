@@ -14,6 +14,7 @@ if [ ! -d "$SRC" ]; then
   mkdir -p "$SRC"
   curl -sSL https://dl.winehq.org/vkd3d/source/vkd3d-1.19.tar.xz | tar -xJ -C "$SRC" --strip-components=1
   git -C "$SRC" apply --recount --whitespace=nowarn "$ROOT/patches/vkd3d-sm1-post-deref-cast.patch"
+  git -C "$SRC" apply --recount --whitespace=nowarn "$ROOT/patches/vkd3d-ctab-uniform-semantics.patch"
 fi
 mkdir -p "$SRC/build-macos"
 cd "$SRC/build-macos"

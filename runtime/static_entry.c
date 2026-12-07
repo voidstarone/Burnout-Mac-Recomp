@@ -2428,10 +2428,12 @@ static int setup_process(const char *game_root, const char *user_root,
     /* COM/D3D11 object model: arena for vtables and guest objects. */
     diag_install();
     d3d9t_init(g_flat);
-    {   /* compiled-shader cache of the D3DX bridge: private, next to the saves */
-        char cache[1024];
+    {   /* compiled-shader cache of the D3DX bridge: private, next to the saves;
+         * the game keeps its own copy of the compiled bytecode as well */
+        char cache[1024], game_cache[1024];
         snprintf(cache, sizeof cache, "%s/port-shader-cache", user_root);
-        d3dxt_init(g_flat, cache);
+        snprintf(game_cache, sizeof game_cache, "%s/AppData/Local/Criterion Games/Burnout Paradise/ShaderCache", user_root);
+        d3dxt_init(g_flat, cache, game_cache);
     }
 #if !defined(__ANDROID__) && !defined(__APPLE__)
     {   /* Host: DXVK's headless WSI takes a size record instead of a window. */

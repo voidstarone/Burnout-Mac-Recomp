@@ -1,6 +1,12 @@
 # Changelog
 
 ## Unreleased
+- **World and cars invisible with on-device compiled shaders (fixed)**: `vkd3d-shader` left every
+  uniform declared with a semantic (`float4x4 world : World`) out of the SM1 constant table, so the
+  game never set the world matrix and drew all meshes off screen; only UI, particles and skid marks
+  showed. New `patches/vkd3d-ctab-uniform-semantics.patch`. On start the D3DX bridge drops cached
+  shaders an older vkd3d build made, and the game's own `ShaderCache`, once (stamp
+  `port-shader-cache/compiler-revision`).
 - **Frame drops while the game saves (fixed)**: the game runs its save thread at
   `THREAD_PRIORITY_IDLE`, but the single-guest-CPU scheduler ignored priorities, so the save thread
   took 4 ms turns alongside the game threads and a save cost about 5–13 fps for several seconds.

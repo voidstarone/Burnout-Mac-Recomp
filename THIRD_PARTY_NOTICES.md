@@ -52,7 +52,8 @@ or DLC ownership.
 
 ### 4. vkd3d-shader (on-device HLSL → D3DBC shader compiler)
 - **Usage:** `libvkd3d-shader.a` (upstream `vkd3d 1.19`, patched with
-  `patches/vkd3d-sm1-post-deref-cast.patch` so all SM3 `vs_3_0`/`ps_3_0` shaders lower cleanly)
+  `patches/vkd3d-sm1-post-deref-cast.patch` so all SM3 `vs_3_0`/`ps_3_0` shaders lower cleanly, and
+  `patches/vkd3d-ctab-uniform-semantics.patch` so uniforms with a semantic appear in the constant table)
   compiles the game's HLSL shaders on-device in Lazy JIT mode without requiring Wine or `d3dx9_37.dll`.
 - **License:** LGPL-2.1-or-later (<https://gitlab.winehq.org/wine/vkd3d>).
 

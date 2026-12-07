@@ -1,0 +1,39 @@
+vkd3d-shader: list uniforms that carry a semantic in the SM1 constant table
+
+ctab_write_uniforms() skipped every extern variable with a semantic, which is
+meant to leave out vertex inputs and outputs but also drops uniforms such as
+`float4x4 world : World < string scope = "object"; >;`. The register is still
+allocated and read by the code, but the CTAB does not name it, so a caller
+that sets constants through ID3DXConstantTable (Burnout Paradise looks up
+"world" by name) never uploads it. Native d3dx9 lists these uniforms; filter
+on is_uniform instead.
+
+--- a/libs/vkd3d-shader/hlsl_codegen.c
++++ b/libs/vkd3d-shader/hlsl_codegen.c
+@@ -10996,7 +10996,7 @@
+     {
+         for (r = 0; r <= HLSL_REGSET_LAST; ++r)
+         {
+-            if (var->semantic.name || !var->regs[r].allocated || !var->last_read)
++            if (!var->is_uniform || !var->regs[r].allocated || !var->last_read)
+                 continue;
+ 
+             ++uniform_count;
+@@ -11035,7 +11035,7 @@
+     {
+         for (r = 0; r <= HLSL_REGSET_LAST; ++r)
+         {
+-            if (var->semantic.name || !var->regs[r].allocated || !var->last_read)
++            if (!var->is_uniform || !var->regs[r].allocated || !var->last_read)
+                 continue;
+ 
+             put_u32(buffer, 0); /* name */
+@@ -11065,7 +11065,7 @@
+             enum hlsl_sampler_dim sampler_dim = HLSL_SAMPLER_DIM_GENERIC;
+             size_t var_offset, name_offset;
+ 
+-            if (var->semantic.name || !var->regs[r].allocated || !var->last_read)
++            if (!var->is_uniform || !var->regs[r].allocated || !var->last_read)
+                 continue;
+ 
+             /* Arrays can be used with multiple different dimensions.

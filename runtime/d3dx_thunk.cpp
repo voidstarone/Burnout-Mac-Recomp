@@ -20,7 +20,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <dirent.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include <mutex>
 #include <algorithm>
@@ -474,9 +476,60 @@ int call_method(Object *object, uint32_t self, uint32_t slot, const uint32_t *a,
     }
 }
 
+// Bytecode an earlier vkd3d-shader build wrote is wrong in a way a cache hit
+// cannot see: before patches/vkd3d-ctab-uniform-semantics.patch its constant
+// table left out every uniform declared with a semantic (`float4x4 world :
+// World`), so the game never set them and drew every mesh off screen. When
+// the stamp below changes, entries vkd3d made are dropped (those the native
+// compiler made stay) together with the game's own compiled-shader cache,
+// which holds the same bytecode, and both are rebuilt on demand.
+constexpr const char *kCompilerRevision = "vkd3d-shader 1.19 + sm1-post-deref-cast + ctab-uniform-semantics";
+
+bool made_by_vkd3d(const std::vector<uint8_t> &response) {
+    if (response.size() < 16 || memcmp(response.data(), "DXCR", 4)) return false;
+    uint32_t header[4]; memcpy(header, response.data(), 16);
+    if ((uint64_t)16 + header[2] > response.size()) return false;
+    const uint8_t *table = nullptr; uint32_t size = 0;
+    if (!header[2] || !find_ctab(response.data() + 16, header[2], &table, &size) || size < 8) return false;
+    uint32_t creator; memcpy(&creator, table + 4, 4);
+    static const char kName[] = "vkd3d-shader";
+    return creator < size && size - creator >= sizeof kName - 1 && !memcmp(table + creator, kName, sizeof kName - 1);
+}
+
+// Removes the files directly inside dir that keep() rejects; returns how many.
+template <class Keep>
+unsigned remove_files(const std::string &dir, Keep keep) {
+    DIR *d = opendir(dir.c_str());
+    if (!d) return 0;
+    unsigned removed = 0;
+    while (struct dirent *e = readdir(d)) {
+        std::string path = dir + "/" + e->d_name;
+        struct stat st;
+        if (stat(path.c_str(), &st) || !S_ISREG(st.st_mode) || keep(path)) continue;
+        if (!unlink(path.c_str())) removed++;
+    }
+    closedir(d);
+    return removed;
+}
+
+void retire_stale_shaders(const std::string &game_shader_cache) {
+    if (g_cache_dir.empty()) return;
+    std::string stamp_path = g_cache_dir + "/compiler-revision";
+    std::vector<uint8_t> stamp;
+    if (read_file(stamp_path, &stamp) && std::string(stamp.begin(), stamp.end()) == kCompilerRevision) return;
+    unsigned port = remove_files(g_cache_dir, [](const std::string &path) {
+        if (path.size() < 5 || path.compare(path.size() - 5, 5, ".dxcr")) return true;
+        std::vector<uint8_t> response;
+        return !read_file(path, &response) || !made_by_vkd3d(response);
+    });
+    unsigned game = game_shader_cache.empty() ? 0 : remove_files(game_shader_cache, [](const std::string &) { return false; });
+    write_file(stamp_path, std::vector<uint8_t>(kCompilerRevision, kCompilerRevision + strlen(kCompilerRevision)));
+    LOGF("D3DX shader compiler changed: dropped %u cached vkd3d shaders and %u game shader-cache files", port, game);
+}
+
 }  // namespace
 
-extern "C" void d3dxt_init(uint8_t *flat, const char *cache_dir) {
+extern "C" void d3dxt_init(uint8_t *flat, const char *cache_dir, const char *game_shader_cache) {
     g_base = flat;
     for (uint32_t slot = 0; slot < sizeof kBufferMethods / sizeof *kBufferMethods; slot++) W32(kVtableBase + slot * 4, kTrapBase + slot * 8);
     for (uint32_t slot = 0; slot < sizeof kTableMethods / sizeof *kTableMethods; slot++) W32(kVtableBase + 0x400 + slot * 4, kTrapBase + 0x1000 + slot * 8);
@@ -486,6 +539,7 @@ extern "C" void d3dxt_init(uint8_t *flat, const char *cache_dir) {
     env = getenv("PORT_D3DX_HELPER");
     g_helper = env ? env : "";
     LOGF("D3DX shader cache: %s%s", g_cache_dir.empty() ? "(none)" : g_cache_dir.c_str(), g_helper.empty() ? "" : " (+ compiler helper)");
+    retire_stale_shaders(game_shader_cache ? game_shader_cache : "");
 }
 
 extern "C" int d3dxt_compile_shader(const uint32_t *args, uint32_t *result) { t_stop = ""; return compile_shader(args, result); }
