@@ -62,6 +62,7 @@
 #include "guest_handles.h"
 #include "guest_locale.h"
 #include "guest_path_map.h"
+#include "port_short_video.h"
 #include "guest_file_api.h"
 #include "guest_peb.h"
 #include "guest_process_heap.h"
@@ -104,6 +105,7 @@ void st_thread_exit_current(void);   /* runtime/static_threads.c */
 #define STACK_TOP         0x30080000u
 #define TEB_BASE          0x7FFDE000u
 #define COMMAND_BASE      0x74000000u
+#define COMMAND_ANSI_OFFSET 0x800u   /* the ANSI copy; g_command_text fits both halves */
 #define MODULE_POOL_BASE  0x71000000u
 #define TLS_VECTOR_BASE   0x76000000u
 #define TLS_VECTOR_SLOTS  64u
@@ -295,6 +297,14 @@ static void thread_stop(const char *kind, uint32_t target) {
 /* flat guest memory                                                   */
 /* ------------------------------------------------------------------ */
 
+/* Guest memory is data to the lazy JIT (its code lives in its own W^X arena),
+ * and Apple Silicon refuses writable+executable mappings outright. */
+#if defined(__APPLE__)
+#define FLAT_PROT (PROT_READ | PROT_WRITE)
+#else
+#define FLAT_PROT (PROT_READ | PROT_WRITE | PROT_EXEC)
+#endif
+
 static int flat_reserve(void) {
     /* One reservation for the entire 32-bit guest address space. MAP_NORESERVE
      * keeps it a pure virtual reservation (pages materialise on first touch),
@@ -303,11 +313,14 @@ static int flat_reserve(void) {
     /* The lifted code was built with the guest base as a constant (no global
      * to load on every memory access), so the reservation has to be exactly
      * there. MAP_FIXED_NOREPLACE fails instead of displacing another mapping. */
-#ifndef MAP_FIXED_NOREPLACE
+#if defined(__APPLE__)
+/* Darwin has no NOREPLACE: the address is passed as a hint and checked below. */
+#define MAP_FIXED_NOREPLACE 0
+#elif !defined(MAP_FIXED_NOREPLACE)
 #define MAP_FIXED_NOREPLACE 0x100000
 #endif
     void *want = (void *)(uintptr_t)(RECOMP_MEM_BASE);
-    void *p = mmap(want, (size_t)FLAT_SIZE, PROT_READ | PROT_WRITE | PROT_EXEC,
+    void *p = mmap(want, (size_t)FLAT_SIZE, FLAT_PROT,
                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
     if (p != MAP_FAILED && p != want) {             /* a kernel without NOREPLACE treats it as a hint */
         munmap(p, (size_t)FLAT_SIZE);
@@ -320,7 +333,7 @@ static int flat_reserve(void) {
         return -1;
     }
 #else
-    void *p = mmap(NULL, (size_t)FLAT_SIZE, PROT_READ | PROT_WRITE | PROT_EXEC,
+    void *p = mmap(NULL, (size_t)FLAT_SIZE, FLAT_PROT,
                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     if (p == MAP_FAILED) {
         fprintf(stderr, "PORT_FATAL flat reservation of 4 GiB failed: %s\n",
@@ -1931,17 +1944,37 @@ static int setup_teb(void) {
                        g_peb, 0);
 }
 
+/* The guest command line: the PEB virtual path of the image, followed by the
+ * game's own switches.
+ *   PORT_SKIP_INTRO=1   "-skipvideos": the game starts without the publisher
+ *                       and developer logo videos
+ *   PORT_GAME_ARGS=...  appended as given */
+static char g_command_text[COMMAND_ANSI_OFFSET / 4] = "C:\\BurnoutPR\\BurnoutPR.exe";
+static void command_line_append(const char *args) {
+    size_t used = strlen(g_command_text);
+    if (used + 1 + strlen(args) >= sizeof g_command_text) {
+        fprintf(stderr, "PORT_NOTE command line full, dropped: %s\n", args);
+        return;
+    }
+    snprintf(g_command_text + used, sizeof g_command_text - used, " %s", args);
+}
 static int setup_command_line(void) {
-    /* C:\BurnoutPR\BurnoutPR.exe as UTF-16LE, matching the PEB virtual path. */
-    static const char text[] = "C:\\BurnoutPR\\BurnoutPR.exe";
-    uint32_t n = (uint32_t)strlen(text);
-    uint8_t *dst = g_flat + COMMAND_BASE;
+    const char *skip = getenv("PORT_SKIP_INTRO"), *extra = getenv("PORT_GAME_ARGS");
+    if (skip && *skip && strcmp(skip, "0")) command_line_append("-skipvideos");
+    if (extra && *extra) command_line_append(extra);
+    uint32_t n = (uint32_t)strlen(g_command_text);
+    if (n > 26) fprintf(stderr, "PORT_NOTE guest command line: %s\n", g_command_text);
+    uint8_t *dst = g_flat + COMMAND_BASE;                   /* UTF-16LE */
     for (uint32_t i = 0; i < n; i++) {
-        dst[i * 2] = (uint8_t)text[i];
+        dst[i * 2] = (uint8_t)g_command_text[i];
         dst[i * 2 + 1] = 0;
     }
     dst[n * 2] = 0;
     dst[n * 2 + 1] = 0;
+    /* GetCommandLineA (run_process_parameters, runtime/host_bridges.c) returns
+     * the ANSI copy half a page further on; the C runtime derives WinMain's
+     * lpCmdLine, where the game looks for its switches, from that one. */
+    memcpy(g_flat + COMMAND_BASE + COMMAND_ANSI_OFFSET, g_command_text, n + 1);
     return 0;
 }
 
@@ -2110,6 +2143,25 @@ int initialize_locale(uint32_t ansi);
 int install_code_page(const uint8_t *bytes, uint32_t size);
 int initialize_character_types(const uint8_t *raw, uint32_t size);
 int initialize_case_maps(const uint8_t *raw, uint32_t size);
+/* PORT_SKIP_INTRO=1, second half (the first is "-skipvideos", see
+ * setup_command_line): the new-game city tour (VIDEOS\\INTRO.VP6) is not
+ * covered by the game's switch and cannot be skipped with a key, so the game
+ * is given a one-frame cut of it (runtime/port_short_video.c), kept with the
+ * user data. */
+static void skip_intro_video(const char *game_root, const char *user_root) {
+    const char *skip = getenv("PORT_SKIP_INTRO");
+    if (!skip || !*skip || !strcmp(skip, "0")) return;
+    char source[2200], cut[2200];
+    snprintf(source, sizeof source, "%s/VIDEOS/INTRO.VP6", game_root);
+    snprintf(cut, sizeof cut, "%s/skip-intro-INTRO.VP6", user_root);
+    if (psv_write_first_frame(source, cut) ||
+        gpm_redirect(g_pmap, "C:\\BurnoutPR\\VIDEOS\\INTRO.VP6", cut)) {
+        fprintf(stderr, "PORT_NOTE PORT_SKIP_INTRO: no short cut of %s, the intro video plays in full\n", source);
+        return;
+    }
+    fprintf(stderr, "PORT_NOTE PORT_SKIP_INTRO: intro video cut to one frame (%s)\n", cut);
+}
+
 static int setup_host_nls(const char *nls_path) {
     if (initialize_pointer_cookie(1767433348u)) return -1;      /* port/diagnostic-pointer-profile.json */
     if (initialize_locale(1252)) return -1;
@@ -2267,7 +2319,7 @@ static int setup_process(const char *game_root, const char *user_root,
     STEP("teb", setup_teb());
 
     STEP("command_line", setup_command_line());
-    uint32_t command_bytes = (uint32_t)(strlen("C:\\BurnoutPR\\BurnoutPR.exe") + 1) * 2;
+    uint32_t command_bytes = (uint32_t)(strlen(g_command_text) + 1) * 2;
     STEP("gp_initialize",
          gp_initialize(g_mem, IMAGE_BASE, g_image_size, g_entry_va, COMMAND_BASE,
                        command_bytes, &g_loader));
@@ -2305,6 +2357,7 @@ static int setup_process(const char *game_root, const char *user_root,
             fprintf(stderr, "PORT_MODS overlay %s\n", mr);
         }
     }
+    skip_intro_video(game_root, user_root);
     STEP("gfa_create", gfa_create(g_pmap, &g_locale, &g_fileapi));
 
     /* ---- A14: bridge table + context of every wired module ---- */
@@ -2352,7 +2405,7 @@ static int setup_process(const char *game_root, const char *user_root,
         snprintf(cache, sizeof cache, "%s/port-shader-cache", user_root);
         d3dxt_init(g_flat, cache);
     }
-#ifndef __ANDROID__
+#if !defined(__ANDROID__) && !defined(__APPLE__)
     {   /* Host: DXVK's headless WSI takes a size record instead of a window. */
         static struct { int32_t width, height, format; } host_window = { 1280, 720, 0 };
         const char *size = getenv("PORT_WINDOW");
@@ -2663,8 +2716,9 @@ static void load_port_env(const char *game_root) {
     fclose(f);
 }
 
-#ifdef __ANDROID__
-/* Android front end (android/jni/port_main.c): the surface of the activity is
+#if defined(__ANDROID__) || defined(__APPLE__)
+/* Android front end (android/jni/port_main.c) and macOS front end
+ * (macos/mac_host.m): the surface of the activity / the CAMetalLayer record is
  * the window Direct3D renders to. Returning 0 takes the window over. */
 int port_set_native_window(void *window, int width, int height) {
     d3d9t_set_native_window(window, width, height);

@@ -1,0 +1,30 @@
+diff --git a/sm3/sm3_resources.cpp b/sm3/sm3_resources.cpp
+index af1c591..c97afaa 100644
+--- a/sm3/sm3_resources.cpp
++++ b/sm3/sm3_resources.cpp
+@@ -772,9 +772,25 @@ void ResourceMap::emitSampleDref(
+     sizedDy = buildVector(builder, ir::ScalarType::eF32, texCoordComponentCount, dyComponents.data());
+   }
+ 
++#ifdef __APPLE__
++  /* Port (macOS / MoltenVK): Metal types a texture as either colour or depth
++   * for the whole shader. A depth-compare sample of the same image as the
++   * colour path would turn every colour sample into a single-channel depth
++   * read. Sample the depth as colour and compare here (D3D9 shadow compare:
++   * reference <= stored depth). */
++  auto vec4Type = ir::BasicType(ir::ScalarType::eF32, 4u);
++  auto depthColor = builder.add(ir::Op::ImageSample(vec4Type,
++    descriptor, sampler, ir::SsaDef(), sizedTexCoord, ir::SsaDef(),
++    lod, lodBias, ir::SsaDef(), sizedDx, sizedDy, ir::SsaDef()));
++  auto storedDepth = ir::extractFromVector(builder, depthColor, 0u);
++  auto passes = builder.add(ir::Op::FLe(ir::ScalarType::eBool, reference, storedDepth));
++  auto drefResult = builder.add(ir::Op::Select(ir::ScalarType::eF32, passes,
++    builder.makeConstant(1.0f), builder.makeConstant(0.0f)));
++#else
+   auto drefResult = builder.add(ir::Op::ImageSample(ir::ScalarType::eF32,
+     descriptor, sampler, ir::SsaDef(), sizedTexCoord, ir::SsaDef(),
+     lod, lodBias, ir::SsaDef(), sizedDx, sizedDy, reference));
++#endif
+   drefResult = broadcastScalar(builder, drefResult, WriteMask(ComponentBit::eAll));
+   builder.add(ir::Op::Return(ir::BasicType(ir::ScalarType::eF32, 4u), drefResult));
+ }

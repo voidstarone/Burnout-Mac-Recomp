@@ -1,0 +1,395 @@
+diff --git a/include/native/macos/android/native_window.h b/include/native/macos/android/native_window.h
+new file mode 100644
+index 0000000..6fc5b84
+--- /dev/null
++++ b/include/native/macos/android/native_window.h
+@@ -0,0 +1,32 @@
++#pragma once
++/* Host stand-in for the NDK's <android/native_window.h>, used only by the
++ * macOS WSI build (DXVK_WSI_MACOS): the "window" is a record owned by the
++ * embedding application, carrying a CAMetalLayer* the host created from its
++ * NSView; the Vulkan surface is a VK_EXT_metal_surface (MoltenVK). */
++#include <stdint.h>
++#ifdef __cplusplus
++extern "C" {
++#endif
++typedef struct ANativeWindow {
++  void*   metal_layer;  /* CAMetalLayer*, provided by the macOS host */
++  int32_t width;
++  int32_t height;
++  int32_t format;
++} ANativeWindow;
++static inline int32_t ANativeWindow_getWidth(ANativeWindow* window) {
++  return window ? window->width : -1;
++}
++static inline int32_t ANativeWindow_getHeight(ANativeWindow* window) {
++  return window ? window->height : -1;
++}
++static inline int32_t ANativeWindow_setBuffersGeometry(
++    ANativeWindow* window, int32_t width, int32_t height, int32_t format) {
++  if (!window) return -1;
++  if (width > 0)  window->width = width;
++  if (height > 0) window->height = height;
++  if (format)     window->format = format;
++  return 0;
++}
++#ifdef __cplusplus
++}
++#endif
+diff --git a/meson.build b/meson.build
+index 7ad4878..60ce979 100644
+--- a/meson.build
++++ b/meson.build
+@@ -157,8 +157,12 @@ else
+   # (include/native/headless) and VK_EXT_headless_surface. Enabled with
+   # `dxvk_headless_wsi = true` in the [properties] of the machine file.
+   headless_wsi = meson.get_external_property('dxvk_headless_wsi', false)
++  # macOS host builds: same driver on a CAMetalLayer stand-in
++  # (include/native/macos) and VK_EXT_metal_surface (MoltenVK). Enabled with
++  # `dxvk_macos_wsi = true` in the [properties] of the machine file.
++  macos_wsi = meson.get_external_property('dxvk_macos_wsi', false)
+ 
+-  if platform == 'android' or headless_wsi
++  if platform == 'android' or headless_wsi or macos_wsi
+     # DXVK Native on Android: the WSI is implemented directly on top of
+     # ANativeWindow (src/wsi/android) instead of SDL/GLFW, so no window system
+     # library is required. libandroid provides ANativeWindow_*.
+@@ -168,6 +172,9 @@ else
+     if headless_wsi
+       compiler_args += ['-DDXVK_WSI_HEADLESS']
+       dxvk_include_dirs += ['./include/native/headless']
++    elif macos_wsi
++      compiler_args += ['-DDXVK_WSI_MACOS', '-DVK_USE_PLATFORM_METAL_EXT']
++      dxvk_include_dirs += ['./include/native/macos']
+     else
+       lib_android = cpp.find_library('android')
+       # src/util/log/log.cpp writes to logcat on Android.
+@@ -226,6 +233,11 @@ glsl_args = [
+ if get_option('debug')
+   glsl_args += ['-gVS']
+ endif
++# Port (macOS / MoltenVK): Metal cannot sample one texture both as colour and
++# as a depth-compare texture; the shaders compare in code instead.
++if meson.get_external_property('dxvk_macos_wsi', false)
++  glsl_args += ['-DDXVK_NO_SHADOW_SAMPLERS']
++endif
+ glsl_generator = generator(
+   glsl_compiler,
+   output    : [ '@BASENAME@.h' ],
+diff --git a/src/d3d9/meson.build b/src/d3d9/meson.build
+index 53d23a6..53f2ea4 100644
+--- a/src/d3d9/meson.build
++++ b/src/d3d9/meson.build
+@@ -55,7 +55,7 @@ d3d9_src = [
+ d3d9_ld_args      = []
+ d3d9_link_depends = []
+ 
+-if platform != 'windows'
++if (platform != 'windows') and host_machine.system() != 'darwin'  # ld64 has no version scripts
+   d3d9_ld_args      += [ '-Wl,--version-script', join_paths(meson.current_source_dir(), 'd3d9.sym') ]
+   d3d9_link_depends += files('d3d9.sym')
+ endif
+diff --git a/src/d3d9/shaders/d3d9_fixed_function_frag.glsl b/src/d3d9/shaders/d3d9_fixed_function_frag.glsl
+index 182c665..6df3e5f 100644
+--- a/src/d3d9/shaders/d3d9_fixed_function_frag.glsl
++++ b/src/d3d9/shaders/d3d9_fixed_function_frag.glsl
+@@ -305,7 +305,12 @@ vec4 sampleTexture(uint stage, vec4 texcoord, vec4 previousStageTextureVal) {
+         case TEXTURE_TYPE_2D:
+             if (state.mode >= SAMPLER_MODE_DREF) {
+                 texcoord.z = adjustDref(texcoord.z, state);
++#ifdef DXVK_NO_SHADOW_SAMPLERS
++                // Port (macOS / MoltenVK): see sm3_resources.cpp emitSampleDref.
++                texVal = vec4(step(texcoord.z, texture(sampler2D(t2d[stage], sampler_heap[loadSamplerHeapIndex(stage)]), texcoord.xy).x));
++#else
+                 texVal = texture(sampler2DShadow(t2d[stage], sampler_heap[loadSamplerHeapIndex(stage)]), texcoord.xyz).xxxx;
++#endif
+             } else {
+                 texVal = texture(sampler2D(t2d[stage], sampler_heap[loadSamplerHeapIndex(stage)]), texcoord.xy);
+             }
+@@ -313,7 +318,11 @@ vec4 sampleTexture(uint stage, vec4 texcoord, vec4 previousStageTextureVal) {
+         case TEXTURE_TYPE_CUBE:
+             if (state.mode >= SAMPLER_MODE_DREF) {
+                 texcoord.w = adjustDref(texcoord.w, state);
++#ifdef DXVK_NO_SHADOW_SAMPLERS
++                texVal = vec4(step(texcoord.w, texture(samplerCube(tcube[stage], sampler_heap[loadSamplerHeapIndex(stage)]), texcoord.xyz).x));
++#else
+                 texVal = texture(samplerCubeShadow(tcube[stage], sampler_heap[loadSamplerHeapIndex(stage)]), texcoord).xxxx;
++#endif
+             } else {
+                 texVal = texture(samplerCube(tcube[stage], sampler_heap[loadSamplerHeapIndex(stage)]), texcoord.xyz);
+             }
+diff --git a/src/dxvk/dxvk_context.cpp b/src/dxvk/dxvk_context.cpp
+index 7c6a4c8..d47d8bb 100644
+--- a/src/dxvk/dxvk_context.cpp
++++ b/src/dxvk/dxvk_context.cpp
+@@ -7821,7 +7821,7 @@ namespace dxvk {
+       m_cmd->track(m_state.vi.indexBuffer.buffer(), DxvkAccess::Read);
+     } else {
+       // Bind null index buffer to read all zeroes, not too useful but well-defined
+-      m_cmd->cmdBindIndexBuffer2(VK_NULL_HANDLE, 0, VK_WHOLE_SIZE, m_state.vi.indexType);
++      m_cmd->cmdBindIndexBuffer2(getNullVertexBuffer(), 0, VK_WHOLE_SIZE, m_state.vi.indexType);
+     }
+   }
+   
+@@ -7866,9 +7866,9 @@ namespace dxvk {
+ 
+         m_cmd->track(m_state.vi.vertexBuffers[binding].buffer(), DxvkAccess::Read);
+       } else {
+-        buffers[i] = VK_NULL_HANDLE;
++        buffers[i] = getNullVertexBuffer();
+         offsets[i] = 0;
+-        lengths[i] = 0;
++        lengths[i] = buffers[i] ? NullVertexBufferSize : 0;
+         strides[i] = 0;
+       }
+     }
+@@ -9249,6 +9249,32 @@ namespace dxvk {
+   }
+ 
+ 
++  VkBuffer DxvkContext::getNullVertexBuffer() {
++    if (likely(m_device->features().extRobustness2.nullDescriptor))
++      return VK_NULL_HANDLE;
++
++    if (unlikely(!m_nullVertexBuffer)) {
++      DxvkBufferCreateInfo bufInfo;
++      bufInfo.size    = NullVertexBufferSize;
++      bufInfo.usage   = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT
++                      | VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
++      bufInfo.stages  = VK_PIPELINE_STAGE_VERTEX_INPUT_BIT;
++      bufInfo.access  = VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT
++                      | VK_ACCESS_INDEX_READ_BIT;
++      bufInfo.debugName = "Null vertex buffer";
++
++      m_nullVertexBuffer = m_device->createBuffer(bufInfo,
++        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
++        VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
++
++      std::memset(m_nullVertexBuffer->mapPtr(0), 0, NullVertexBufferSize);
++    }
++
++    m_cmd->track(m_nullVertexBuffer, DxvkAccess::Read);
++    return m_nullVertexBuffer->getSliceInfo().buffer;
++  }
++
++
+   DxvkResourceBufferInfo DxvkContext::allocateSpecDataBuffer(const DxvkPipelineLayout* layout) {
+     if (unlikely(!m_specBuffer)) {
+       DxvkBufferCreateInfo bufInfo;
+diff --git a/src/dxvk/dxvk_context.h b/src/dxvk/dxvk_context.h
+index 2d73c55..8cfa4e8 100644
+--- a/src/dxvk/dxvk_context.h
++++ b/src/dxvk/dxvk_context.h
+@@ -24,6 +24,7 @@ namespace dxvk {
+   class DxvkContext : public RcObject {
+     constexpr static VkDeviceSize MaxDiscardSizeInRp = 256u << 10u;
+     constexpr static VkDeviceSize MaxDiscardSize     =  16u << 10u;
++    constexpr static VkDeviceSize NullVertexBufferSize = 4096u;
+ 
+     constexpr static uint32_t DirectMultiDrawBatchSize = 256u;
+ 
+@@ -1349,6 +1350,7 @@ namespace dxvk {
+ 
+     Rc<DxvkCommandList>     m_cmd;
+     Rc<DxvkBuffer>          m_zeroBuffer;
++    Rc<DxvkBuffer>          m_nullVertexBuffer;
+     Rc<DxvkBuffer>          m_specBuffer;
+ 
+     Rc<DxvkBuffer>          m_scratchBuffer;
+@@ -1904,6 +1906,11 @@ namespace dxvk {
+ 
+     void freeZeroBuffer();
+ 
++    // Port: zero-filled stand-in for unbound vertex and index buffers on
++    // devices without VK_EXT_robustness2 nullDescriptor (MoltenVK).
++    // Returns VK_NULL_HANDLE where null bindings are supported.
++    VkBuffer getNullVertexBuffer();
++
+     void resizeDescriptorArrays(
+             uint32_t                  bindingCount);
+ 
+diff --git a/src/dxvk/dxvk_device_info.cpp b/src/dxvk/dxvk_device_info.cpp
+index 30d5d71..7b30d55 100644
+--- a/src/dxvk/dxvk_device_info.cpp
++++ b/src/dxvk/dxvk_device_info.cpp
+@@ -2,6 +2,7 @@
+ #include <iomanip>
+ #include <set>
+ #include <sstream>
++#include <string_view>
+ #include <type_traits>
+ 
+ #include "dxvk_device_info.h"
+@@ -765,17 +766,42 @@ namespace dxvk {
+     if (m_queueMapping.graphics.family == VK_QUEUE_FAMILY_IGNORED)
+       return std::string("Device does not have a graphics queue");
+ 
++    std::optional<std::string> firstMissing;
++
+     for (const auto& f : getFeatureList()) {
+       if (f.featureRequired && !(*f.featureEnabled)) {
++#ifdef __APPLE__
++        // Port (macOS / MoltenVK): Metal has no geometry shaders, cull
++        // distances, depth-clip control or null descriptors. The D3D9 front
++        // end, the only one this build carries, uses none of the first two;
++        // depth clipping falls back to the depth clamp state, and MoltenVK
++        // leaves unbound resource slots empty.
++        static const std::array<std::string_view, 5> s_metalOptional = {{
++          "geometryShader", "shaderCullDistance", "depthClipEnable",
++          "robustBufferAccess2", "nullDescriptor" }};
++
++        if (std::find(s_metalOptional.begin(), s_metalOptional.end(),
++            std::string_view(f.readableName)) != s_metalOptional.end()) {
++          Logger::warn(str::format("  Port: continuing without '", f.readableName, "'"));
++          continue;
++        }
++#endif
+         std::string message = str::format("Device does not support required feature '", f.readableName, "'");
+ 
+         if (f.extensionEnabled)
+           message += str::format(" (extension: ", f.extensionEnabled->extensionName, ")");
+ 
+-        return message;
++        // Port: report every missing feature, not only the first one.
++        Logger::info(str::format("  Missing: ", message));
++
++        if (!firstMissing)
++          firstMissing = message;
+       }
+     }
+ 
++    if (firstMissing)
++      return firstMissing;
++
+     if (!m_featuresEnabled.extDescriptorHeap.descriptorHeap && m_properties.core.properties.limits.maxPushConstantsSize < MaxTotalPushDataSize)
+       return str::format("Device does not support ", MaxTotalPushDataSize, " of push data");
+ 
+diff --git a/src/util/util_env.cpp b/src/util/util_env.cpp
+index 556327c..339bb57 100644
+--- a/src/util/util_env.cpp
++++ b/src/util/util_env.cpp
+@@ -6,6 +6,10 @@
+ #ifdef __linux__
+ #include <unistd.h>
+ #include <limits.h>
++#elif defined(__APPLE__)
++#include <mach-o/dyld.h>
++#include <limits.h>
++#include <pthread.h>
+ #elif defined(__FreeBSD__)
+ #include <sys/sysctl.h>
+ #include <unistd.h>
+@@ -102,6 +106,14 @@ namespace dxvk::env {
+     size_t count = readlink("/proc/self/exe", exePath.data(), exePath.size());
+ 
+     return std::string(exePath.begin(), exePath.begin() + count);
++#elif defined(__APPLE__)
++    std::array<char, PATH_MAX> exePath = {};
++    uint32_t size = exePath.size();
++
++    if (_NSGetExecutablePath(exePath.data(), &size) != 0)
++      return "";
++
++    return std::string(exePath.data());
+ #elif defined(__FreeBSD__)
+     int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PATHNAME, getpid()};
+     char exePath[PATH_MAX] = {};
+@@ -136,7 +148,11 @@ namespace dxvk::env {
+ #else
+     std::array<char, 16> posixName = {};
+     dxvk::str::strlcpy(posixName.data(), name.c_str(), 16);
++#ifdef __APPLE__
++    ::pthread_setname_np(posixName.data());
++#else
+     ::pthread_setname_np(pthread_self(), posixName.data());
++#endif
+ #endif
+   }
+ 
+diff --git a/src/util/util_win32_compat.h b/src/util/util_win32_compat.h
+index b706dca..7a4b4a1 100644
+--- a/src/util/util_win32_compat.h
++++ b/src/util/util_win32_compat.h
+@@ -1,6 +1,6 @@
+ #pragma once
+ 
+-#if defined(__unix__)
++#if defined(__unix__) || defined(__APPLE__)
+ 
+ #include <windows.h>
+ #include <dlfcn.h>
+diff --git a/src/vulkan/vulkan_loader.cpp b/src/vulkan/vulkan_loader.cpp
+index f9d1e98..3b19ac6 100644
+--- a/src/vulkan/vulkan_loader.cpp
++++ b/src/vulkan/vulkan_loader.cpp
+@@ -14,6 +14,12 @@ namespace dxvk::vk {
+ #ifdef _WIN32
+       "winevulkan.dll",
+       "vulkan-1.dll",
++#elif defined(__APPLE__)
++      // MoltenVK directly: the Khronos loader only lists it as a portability
++      // driver (VK_KHR_portability_enumeration), which DXVK does not request.
++      // Bare name: DYLD_LIBRARY_PATH / rpath / /usr/local/lib; then Homebrew.
++      "libMoltenVK.dylib",
++      "/opt/homebrew/lib/libMoltenVK.dylib",
+ #else
+       "libvulkan.so",
+       "libvulkan.so.1",
+diff --git a/src/wsi/android/wsi_platform_android.cpp b/src/wsi/android/wsi_platform_android.cpp
+index cbc9493..62bc0ee 100644
+--- a/src/wsi/android/wsi_platform_android.cpp
++++ b/src/wsi/android/wsi_platform_android.cpp
+@@ -48,6 +48,8 @@ namespace dxvk::wsi {
+   AndroidWsiDriver::AndroidWsiDriver() {
+ #if defined(DXVK_WSI_HEADLESS)
+     Logger::info("Android WSI (headless host build): using VK_EXT_headless_surface");
++#elif defined(DXVK_WSI_MACOS)
++    Logger::info("Android WSI (macOS build): using CAMetalLayer surfaces via VK_EXT_metal_surface");
+ #else
+     Logger::info("Android WSI: using ANativeWindow surfaces via vkCreateAndroidSurfaceKHR");
+ #endif
+@@ -58,6 +60,8 @@ namespace dxvk::wsi {
+   std::vector<const char *> AndroidWsiDriver::getInstanceExtensions() {
+ #if defined(DXVK_WSI_HEADLESS)
+     return { VK_EXT_HEADLESS_SURFACE_EXTENSION_NAME };
++#elif defined(DXVK_WSI_MACOS)
++    return { VK_EXT_METAL_SURFACE_EXTENSION_NAME };
+ #else
+     return { VK_KHR_ANDROID_SURFACE_EXTENSION_NAME };
+ #endif
+diff --git a/src/wsi/android/wsi_window_android.cpp b/src/wsi/android/wsi_window_android.cpp
+index 6101d7e..88454d2 100644
+--- a/src/wsi/android/wsi_window_android.cpp
++++ b/src/wsi/android/wsi_window_android.cpp
+@@ -182,6 +182,31 @@ namespace dxvk::wsi {
+       Logger::err(str::format("Android WSI (headless): vkCreateHeadlessSurfaceEXT failed: ", headlessResult));
+ 
+     return headlessResult;
++#elif defined(DXVK_WSI_MACOS)
++    if (!window->metal_layer) {
++      Logger::err("Android WSI (macOS): createSurface: null CAMetalLayer");
++      return VK_ERROR_INITIALIZATION_FAILED;
++    }
++
++    auto pfnCreateMetalSurface = reinterpret_cast<PFN_vkCreateMetalSurfaceEXT>(
++      pfnVkGetInstanceProcAddr(instance, "vkCreateMetalSurfaceEXT"));
++
++    if (!pfnCreateMetalSurface) {
++      Logger::err("Android WSI (macOS): vkCreateMetalSurfaceEXT not available");
++      return VK_ERROR_EXTENSION_NOT_PRESENT;
++    }
++
++    androidUpdateDisplayMetricsFromWindow(window);
++
++    VkMetalSurfaceCreateInfoEXT info = { VK_STRUCTURE_TYPE_METAL_SURFACE_CREATE_INFO_EXT };
++    info.pLayer = window->metal_layer;
++
++    VkResult result = pfnCreateMetalSurface(instance, &info, nullptr, pSurface);
++
++    if (result != VK_SUCCESS)
++      Logger::err(str::format("Android WSI (macOS): vkCreateMetalSurfaceEXT failed: ", result));
++
++    return result;
+ #else
+     auto pfnCreateAndroidSurface = reinterpret_cast<PFN_vkCreateAndroidSurfaceKHR>(
+       pfnVkGetInstanceProcAddr(instance, "vkCreateAndroidSurfaceKHR"));

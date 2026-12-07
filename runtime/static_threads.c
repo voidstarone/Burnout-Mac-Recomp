@@ -34,6 +34,19 @@ void port_run_guest(uint32_t va, uint32_t sentinel);
 const char *port_act_enter(const char *what);   /* runtime/port_prof.c */
 void port_act_leave(const char *previous);
 
+#include "port_tid.h"
+
+/* Per-thread signal delivery by kernel thread id. macOS has no
+ * async-signal-safe way to signal a thread by that id, so the diagnostic
+ * broadcast of st_signal_others is not available there. */
+static inline void port_signal_thread(pid_t process, pid_t tid, int sig) {
+#ifdef __APPLE__
+    (void)process; (void)tid; (void)sig;
+#else
+    syscall(SYS_tgkill, process, tid, sig);
+#endif
+}
+
 /* ================================================================== */
 /* the machine: one guest CPU, scheduled like a uniprocessor            */
 /* ================================================================== */
@@ -89,7 +102,7 @@ static StLockUser *st_lock_user(void) {
     int index = atomic_fetch_add(&st_lock_user_count, 1);
     static StLockUser overflow;
     st_lock_me = index < ST_LOCK_USERS ? &st_lock_users[index] : &overflow;
-    st_lock_me->tid = (int)syscall(SYS_gettid);
+    st_lock_me->tid = (int)port_gettid();
     return st_lock_me;
 }
 void st_machine_report_reset(void) {
@@ -311,6 +324,7 @@ void st_apply_guest_affinity(void) {
  * periodically (new host threads appear after device creation, Reset, audio
  * start); cheap, it only reads /proc/self/task. */
 void st_isolate_host_threads(void) {
+#ifdef __linux__                    /* reads /proc/self/task; other hosts schedule freely */
     if (st_guest_mask <= 0) return;
     cpu_set_t host;
     CPU_ZERO(&host);
@@ -344,6 +358,7 @@ void st_isolate_host_threads(void) {
     }
     closedir(dir);
     (void)moved;
+#endif
 }
 
 /* ================================================================== */
@@ -594,7 +609,7 @@ static void *st_thread_main(void *arg) {
 
     uint32_t exit_code = 0;
     volatile int exited = 0;
-    st_note_kernel_tid(launch.thread_id, (pid_t)syscall(SYS_gettid));
+    st_note_kernel_tid(launch.thread_id, port_gettid());
     st_apply_guest_affinity();
     {   /* Name the host thread after the guest start routine (profiles, top -H). */
         char name[16];
@@ -743,10 +758,10 @@ static void st_note_kernel_tid(uint32_t thread_id, pid_t tid) {
     pthread_mutex_unlock(&st_tid_lock);
 }
 void st_signal_others(int sig) {
-    pid_t self = (pid_t)syscall(SYS_gettid), process = getpid();
+    pid_t self = port_gettid(), process = getpid();
     for (uint32_t i = 0; i < ST_GUEST_MAX_THREADS; i++) {       /* no lock: called from a signal handler */
         pid_t tid = st_tids[i].tid;
-        if (tid > 0 && tid != self) syscall(SYS_tgkill, process, tid, sig);
+        if (tid > 0 && tid != self) port_signal_thread(process, tid, sig);
     }
-    if (self != process) syscall(SYS_tgkill, process, process, sig);   /* the main thread */
+    if (self != process) port_signal_thread(process, process, sig);   /* the main thread */
 }

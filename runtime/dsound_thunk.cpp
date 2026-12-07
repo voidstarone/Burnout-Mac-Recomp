@@ -23,6 +23,15 @@
 #include <time.h>
 #include <unistd.h>
 
+/* Darwin has no clock_nanosleep; macos/mac_compat.c provides it. */
+#if defined(__APPLE__)
+extern "C" int clock_nanosleep(clockid_t clock_id, int flags,
+                               const struct timespec *req, struct timespec *rem);
+#ifndef TIMER_ABSTIME
+#define TIMER_ABSTIME 1
+#endif
+#endif
+
 #include <atomic>
 #include <mutex>
 #include <unordered_map>
@@ -89,6 +98,7 @@ struct Sound {                                              // one buffer (or th
     std::vector<Notify> notifies;
     uint32_t notify_object = 0;                             // guest IDirectSoundNotify of this buffer
     uint32_t owner = 0;                                     // buffer a notify object belongs to
+    double fed_at = 0, report_at = 0, longest_gap = 0;      // PORT_TRACE_AUDIO: how regularly the game refills it
 };
 std::mutex g_lock;                                          // objects and every buffer field
 std::unordered_map<uint32_t, Sound *> g_objects;
@@ -185,7 +195,11 @@ void mix_locked(float *out, uint32_t frames) {
 // Host: a clock keeps the cursors moving at real-time rate.
 FILE *g_wav; uint32_t g_wav_bytes;
 void *mixer_thread(void *) {
+#if defined(__APPLE__)
+    pthread_setname_np("port-mixer");
+#else
     pthread_setname_np(pthread_self(), "port-mixer");
+#endif
     const uint32_t period = kRate / 100;                    // 10 ms
     std::vector<float> block(period * kChannels);
     std::vector<int16_t> pcm(period * kChannels);
@@ -284,6 +298,25 @@ int sound_method(Sound *self, uint32_t self_va, uint32_t slot, const uint32_t *a
 }
 
 // ----------------------------------------------------- IDirectSoundBuffer8
+// PORT_TRACE_AUDIO: a streaming (looping) buffer replays old sound when the
+// game refills it later than the buffer is long. Reports, every 5 s per
+// buffer, the longest pause between two Lock calls next to the buffer length.
+void trace_feed(Sound *s, uint32_t va) {
+    static int trace = -1;
+    if (trace < 0) trace = getenv("PORT_TRACE_AUDIO") ? 1 : 0;
+    if (!trace || !s->playing || !s->looping) { s->fed_at = 0; return; }
+    timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    double now = (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+    if (s->fed_at > 0 && now - s->fed_at > s->longest_gap) s->longest_gap = now - s->fed_at;
+    s->fed_at = now;
+    if (s->report_at == 0) s->report_at = now;
+    if (now - s->report_at < 5.0) return;
+    double length = (double)s->bytes / s->format.align / (s->frequency ? s->frequency : s->format.rate);
+    LOGF("DSOUND feed 0x%08X: longest pause %.0f ms, buffer %.0f ms%s", (unsigned)va, s->longest_gap * 1e3, length * 1e3,
+         s->longest_gap > length ? " (UNDERRUN)" : "");
+    s->report_at = now; s->longest_gap = 0;
+}
+
 int buffer_method(Sound *self, uint32_t self_va, uint32_t slot, const uint32_t *a, uint32_t *r) {
     std::unique_lock<std::mutex> guard(g_lock);
     uint32_t align = self->format.align ? self->format.align : 1;
@@ -323,6 +356,7 @@ int buffer_method(Sound *self, uint32_t self_va, uint32_t slot, const uint32_t *
     case 11: {                                              // Lock(offset, bytes, ppv1, pcb1, ppv2, pcb2, flags)
         if (self->primary) { *r = DSERR_INVALIDCALL; return 0; }
         uint32_t offset = a[1], bytes = a[2], flags = a[7];
+        trace_feed(self, self_va);
         if (flags & 1) {                                    // DSBLOCK_FROMWRITECURSOR
             uint32_t lead = (uint32_t)((uint64_t)(self->frequency ? self->frequency : self->format.rate) * 15 / 1000) * align;
             offset = (((uint32_t)self->position * align) + (self->playing ? lead : 0)) % self->bytes;

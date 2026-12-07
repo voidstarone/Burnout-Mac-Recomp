@@ -4,6 +4,7 @@
 #include <sys/resource.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+#include "port_tid.h"
 static int cpu_times(uint64_t *kernel,uint64_t *user){
     struct rusage usage;if(getrusage(RUSAGE_THREAD,&usage))return GM_RANGE;
     struct timeval values[2]={usage.ru_stime,usage.ru_utime};uint64_t ticks[2];
@@ -19,11 +20,11 @@ int gtt_start(GuestThreadClock *clock){
     if(!clock)return GM_RANGE;
     GuestThreadClock value={0};int rc=gst_now(&value.origin.creation);if(rc)return rc;
     rc=cpu_times(&value.origin.kernel,&value.origin.user);if(rc)return rc;
-    value.owner=(int64_t)syscall(SYS_gettid);if(value.owner<=0)return GM_RANGE;
+    value.owner=(int64_t)port_gettid();if(value.owner<=0)return GM_RANGE;
     *clock=value;return GM_OK;
 }
 int gtt_sample(const GuestThreadClock *clock,GuestThreadTimes *times){
-    if(!clock || !times || !clock->origin.creation || clock->owner!=(int64_t)syscall(SYS_gettid))return GM_UNSUPPORTED;
+    if(!clock || !times || !clock->origin.creation || clock->owner!=(int64_t)port_gettid())return GM_UNSUPPORTED;
     GuestThreadTimes value={clock->origin.creation,0,0,0};
     int rc=cpu_times(&value.kernel,&value.user);if(rc)return rc;
     if(value.kernel<clock->origin.kernel || value.user<clock->origin.user)return GM_RANGE;

@@ -28,6 +28,8 @@ struct GuestPathMap {
     uint32_t count;
     GpmCacheEntry cache[GPM_CACHE_SLOTS];
     char mod_root[GPM_MAX_HOST];   /* optional read overlay for C:\\BurnoutPR */
+    struct { char guest[GPM_MAX_PATH]; char host[GPM_MAX_HOST]; } redirects[GPM_MAX_REDIRECTS];
+    uint32_t redirect_count;       /* single files read from somewhere else */
 };
 
 static int lower(int c){ return (c>='A'&&c<='Z') ? c+32 : c; }
@@ -329,6 +331,25 @@ int gpm_set_mod_root(GuestPathMap *m,const char *mod_root){
     return GPM_OK;
 }
 
+int gpm_redirect(GuestPathMap *m,const char *guest_utf8,const char *host_path){
+    if(!m || !guest_utf8 || !host_path)return GPM_INVALID;
+    if(m->redirect_count>=GPM_MAX_REDIRECTS || strlen(host_path)>=GPM_MAX_HOST)return GPM_TOO_LONG;
+    int rc=gpm_normalize(guest_utf8,m->redirects[m->redirect_count].guest,GPM_MAX_PATH);
+    if(rc)return rc;
+    strcpy(m->redirects[m->redirect_count].host,host_path);
+    m->redirect_count++;
+    return GPM_OK;
+}
+
+/* The host file a read of this guest file was redirected to, or NULL. */
+static const char *redirect_of(const GuestPathMap *m,const char *guest_utf8){
+    char canon[GPM_MAX_PATH];
+    if(!m->redirect_count || gpm_normalize(guest_utf8,canon,sizeof(canon)))return NULL;
+    for(uint32_t i=0;i<m->redirect_count;i++)
+        if(fold_equal(canon,m->redirects[i].guest))return m->redirects[i].host;
+    return NULL;
+}
+
 /* Read-only overlay: an existing file below the mod root replaces the game
  * file of the same relative path (added content such as converted vehicles;
  * the game files themselves stay untouched). Only plain reads use it. */
@@ -358,6 +379,12 @@ int gpm_resolve(GuestPathMap *m,const char *guest_utf8,uint32_t mode,
         return GPM_INVALID;
     static int trace=-1;
     if(trace<0)trace=getenv("PORT_TRACE_FILES") ? 1 : 0;
+    const char *redirected=mode==GPM_MODE_READ ? redirect_of(m,guest_utf8) : NULL;
+    if(redirected && strlen(redirected)<capacity){
+        strcpy(out,redirected);
+        if(trace)fprintf(stderr,"PORT_FILE redirect %s -> %s\n",guest_utf8,out);
+        return GPM_OK;
+    }
     if(mode==GPM_MODE_READ && m->mod_root[0] && resolve_mod(m,guest_utf8,out,capacity)==GPM_OK){
         if(trace)fprintf(stderr,"PORT_FILE mod %s -> %s\n",guest_utf8,out);
         return GPM_OK;

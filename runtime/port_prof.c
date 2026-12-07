@@ -16,6 +16,7 @@
  * why the lock statistics and the per-thread shares are printed with it. */
 #define _GNU_SOURCE
 #include <dlfcn.h>
+#include "port_tid.h"
 #include <pthread.h>
 #include <signal.h>
 #include <stdatomic.h>
@@ -50,7 +51,7 @@ const char *port_act_enter(const char *what) {
     if (act_index < 0) {
         int i = atomic_fetch_add(&act_used, 1);
         if (i >= ACT_SLOTS) { act_index = ACT_SLOTS; return NULL; }
-        atomic_store(&act_slots[i].tid, (int)syscall(SYS_gettid));
+        atomic_store(&act_slots[i].tid, (int)port_gettid());
         act_index = i;
     }
     if (act_index >= ACT_SLOTS) return NULL;
@@ -125,13 +126,17 @@ static void prof_handler(int sig, siginfo_t *info, void *context) {
     if (index >= PROF_MAX_SAMPLES) return;
     ucontext_t *uc = (ucontext_t *)context;
 #if defined(__aarch64__)
+#if defined(__APPLE__)
+    prof_samples[index].pc = (uintptr_t)uc->uc_mcontext->__ss.__pc;
+#else
     prof_samples[index].pc = (uintptr_t)uc->uc_mcontext.pc;
+#endif
 #elif defined(__x86_64__)
     prof_samples[index].pc = (uintptr_t)uc->uc_mcontext.gregs[REG_RIP];
 #else
     prof_samples[index].pc = 0;
 #endif
-    prof_samples[index].tid = (uint32_t)syscall(SYS_gettid);
+    prof_samples[index].tid = (uint32_t)port_gettid();
 }
 
 static double prof_start_after, prof_duration;

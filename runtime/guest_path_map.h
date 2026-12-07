@@ -51,4 +51,8 @@ int gpm_resolve(GuestPathMap *,const char *guest_utf8,uint32_t mode,
  * first tries <mod_root>/<rest> (case-insensitive) and uses it if it exists.
  * Writes and directory lookups always use the game root. NULL/"" clears it. */
 int gpm_set_mod_root(GuestPathMap *,const char *mod_root);
+/* Reads of one guest file open `host_path` instead (an existing host file;
+ * writes and directory listings are not affected). At most GPM_MAX_REDIRECTS. */
+#define GPM_MAX_REDIRECTS 4
+int gpm_redirect(GuestPathMap *,const char *guest_utf8,const char *host_path);
 #endif

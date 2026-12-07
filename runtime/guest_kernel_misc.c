@@ -2035,7 +2035,7 @@ const GuestKernelMiscExport kernel32_misc_exports[] = {
       gkm_get_user_preferred_ui_languages },
     { "kernel32.dll", "TerminateProcess", 8, gkm_terminate_process },
     { "kernel32.dll", "GetExitCodeProcess", 8, gkm_get_exit_code_process },
-    { "kernel32.dll", "RaiseException", 12, gkm_raise_exception },
+    { "kernel32.dll", "RaiseException", 16, gkm_raise_exception },
     { "kernel32.dll", "SetUnhandledExceptionFilter", 4,
       gkm_set_unhandled_exception_filter },
     { "kernel32.dll", "UnhandledExceptionFilter", 4, gkm_unhandled_exception_filter },

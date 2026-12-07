@@ -573,6 +573,15 @@ void drawlog(IDirect3DDevice9 *device, const char *method, const uint32_t *a) {
         snprintf(hashes[0], sizeof hashes[0], "vs:%08x", (unsigned)(fnv64(vcode.data(), vcode.size() * 4) >> 32));
         snprintf(hashes[1], sizeof hashes[1], "ps:%08x", (unsigned)(fnv64(pcode.data(), pcode.size() * 4) >> 32));
         if (strstr(d.match, hashes[0]) || strstr(d.match, hashes[1])) hit = true;
+        if (hit && g_frames.dump_dir) {   // the shader pair itself, for a disassembler
+            const std::vector<uint32_t> *codes[2] = { &vcode, &pcode };
+            for (int which = 0; which < 2; which++) {
+                char path[512];
+                snprintf(path, sizeof path, "%s/%s.d3dbc", g_frames.dump_dir, hashes[which]);
+                FILE *f = fopen(path, "wb");
+                if (f) { fwrite(codes[which]->data(), 4, codes[which]->size(), f); fclose(f); }
+            }
+        }
         for (int which = 0; hit && which < 2; which++)
             for (auto &e : tabs[which]) {
                 if (e.set == 2) {
