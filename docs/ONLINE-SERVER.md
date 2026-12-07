@@ -131,7 +131,8 @@ Android: not yet. The Android front end needs the same TLS proxy (an
 
 ## Operating it
 
-- **Data**: `/srv/paradise/accounts.txt` (names, user IDs, Argon2id hashes)
+- **Data**: `/srv/paradise/accounts.txt` (names, user IDs, Argon2id hashes;
+  split-screen companion accounts end with `companion=<owner ID>/<player>`)
   and `login-tokens.txt` (hashes of "remember me" tokens). Back up
   `accounts.txt`; losing `login-tokens.txt` only makes players type their
   password once. Game lists, player settings and keep-alive state are in

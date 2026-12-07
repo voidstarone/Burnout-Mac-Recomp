@@ -14,7 +14,7 @@
 
 use super::connection::{Rejection, Responder};
 use super::password;
-use crate::accounts::{AccountError, AccountName, AccountStore, VerifiedAccount};
+use crate::accounts::{AccountError, AccountName, AccountStore, CompanionSlot, VerifiedAccount};
 use crate::clock::WallClock;
 use crate::login_tokens::{LoginToken, LoginTokenStore};
 use crate::throttle::LoginThrottle;
@@ -154,6 +154,7 @@ impl<E: Entropy> LobbySession<E> {
         let verified = match request.credentials {
             Credentials::Password { name, encoded_password } => self.check_password(&name, &encoded_password),
             Credentials::Token(token) => self.check_token(&token),
+            Credentials::Companion { owner_token, slot } => self.check_companion(&owner_token, slot),
         };
         let Some(account) = verified else {
             return Ok(vec![AuthReply::Refused.to_packet()]);
@@ -230,6 +231,31 @@ impl<E: Entropy> LobbySession<E> {
         account
     }
 
+    /// The owner's companion account for `slot`, when `owner_token` is a
+    /// valid login token of the owner. The owner's token stays usable;
+    /// failures count against the address like a wrong password.
+    fn check_companion(&self, owner_token: &LoginToken, slot: CompanionSlot) -> Option<VerifiedAccount> {
+        let address_key = format!("addr:{}", self.peer);
+        if !self.services.logins.allowed(&[&address_key]) {
+            eprintln!("security: companion login refused, throttled: {}", self.peer);
+            return None;
+        }
+        let owner = self.services.login_tokens.owner(owner_token, self.services.wall_clock.unix_seconds());
+        let account = match owner.map(|owner| self.services.accounts.companion(owner, slot)) {
+            Some(Ok(account)) => Some(account),
+            Some(Err(e)) => {
+                eprintln!("companion login for player {}: {e}", slot.get());
+                None
+            }
+            None => None,
+        };
+        if account.is_none() {
+            eprintln!("security: companion login failed from {}", self.peer);
+            self.services.logins.record_failure(&[&address_key]);
+        }
+        account
+    }
+
     fn create_account(&mut self, packet: &Packet) -> Result<Vec<Packet>, Rejection> {
         let reject = |reason: &dyn std::fmt::Display| Rejection::new(packet.command, reason);
         self.acct_attempts += 1;
@@ -251,7 +277,7 @@ impl<E: Entropy> LobbySession<E> {
                     AcctReply::Created { name: name.as_str().to_owned() }
                 }
                 Err(AccountError::NameTaken) => AcctReply::NameTaken,
-                Err(error @ AccountError::Internal(_)) => return Err(reject(&error)),
+                Err(error @ (AccountError::Internal(_) | AccountError::NotAnOwner)) => return Err(reject(&error)),
             },
         };
         Ok(vec![reply.to_packet()])
@@ -685,6 +711,35 @@ mod tests {
         assert_eq!(replay.account(), None);
         let mut later = handshaken_with(shared);
         assert_eq!(later.respond(&token_auth(&second)).unwrap()[0].code, Tag::ZERO);
+    }
+
+    #[test]
+    fn companion_signs_in_with_the_owners_token_and_leaves_it_usable() {
+        let accounts: Arc<dyn AccountStore> = Arc::new(MemoryAccounts::new(FixedEntropy(1)));
+        let mut shared = services(accounts.clone());
+        shared.login_tokens = Arc::new(crate::login_tokens::MemoryLoginTokens::new(CountingEntropy(0)));
+        handshaken_with(shared.clone()).respond(&acct("Racer", b"hunter2")).unwrap();
+        let owner = token_of(&handshaken_with(shared.clone()).respond(&auth("Racer", b"hunter2")).unwrap()[0]);
+
+        let mut player2 = handshaken_with(shared.clone());
+        let reply = player2.respond(&token_auth(&format!("{owner}-2"))).unwrap();
+        assert!(reply[0].body.starts_with(b"NAME=Racer-2\n"), "{:?}", String::from_utf8_lossy(&reply[0].body));
+        let own = token_of(&reply[0]);
+        assert_ne!(own, owner);
+        let pers = Packet::new(PERS, Tag::ZERO, b"PERS=Racer-2\n\0".to_vec());
+        assert_eq!(player2.respond(&pers).unwrap()[1], WhoPush { user_id: 2, persona: "Racer-2".into(), game: None }.to_packet());
+
+        let again = handshaken_with(shared.clone()).respond(&token_auth(&format!("{owner}-2"))).unwrap();
+        assert!(again[0].body.starts_with(b"NAME=Racer-2\n"), "same slot, same account");
+        let own_reply = handshaken_with(shared.clone()).respond(&token_auth(&own)).unwrap();
+        assert!(own_reply[0].body.starts_with(b"NAME=Racer-2\n"), "the companion's own token");
+        let owner_reply = handshaken_with(shared.clone()).respond(&token_auth(&owner)).unwrap();
+        assert!(owner_reply[0].body.starts_with(b"NAME=Racer\n"), "the owner's token still signs the owner in");
+
+        let refused = handshaken_with(shared.clone()).respond(&token_auth(&format!("{owner}-3"))).unwrap();
+        assert_eq!(refused[0], AuthReply::Refused.to_packet(), "the owner's token is used up now");
+        let refused = handshaken_with(shared).respond(&token_auth(&format!("{}-3", token_of(&own_reply[0])))).unwrap();
+        assert_eq!(refused[0], AuthReply::Refused.to_packet(), "a companion has no companions");
     }
 
     /// A session logged in as `name` with its persona picked.

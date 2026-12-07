@@ -5,6 +5,7 @@
 
 use super::fields::{percent_decode, FieldError, FieldLimits, Fields};
 use super::packet::{Packet, Tag};
+use crate::accounts::CompanionSlot;
 use crate::login_tokens::LoginToken;
 use std::fmt;
 use std::net::Ipv4Addr;
@@ -492,6 +493,11 @@ pub enum Credentials {
     },
     /// A token from an earlier `auth` reply (crate::login_tokens).
     Token(LoginToken),
+    /// `TOKEN=<owner's token>-<slot>`: sign in as the owner's companion
+    /// account for that slot (split screen). The split-screen launcher
+    /// writes this into the extra player's saved token; the reply's token
+    /// replaces it with the companion's own.
+    Companion { owner_token: LoginToken, slot: CompanionSlot },
 }
 
 impl std::fmt::Debug for Credentials {
@@ -501,6 +507,9 @@ impl std::fmt::Debug for Credentials {
                 f.debug_struct("Password").field("name", &String::from_utf8_lossy(name)).finish_non_exhaustive()
             }
             Credentials::Token(token) => f.debug_tuple("Token").field(token).finish(),
+            Credentials::Companion { owner_token, slot } => {
+                f.debug_struct("Companion").field("owner_token", owner_token).field("slot", slot).finish()
+            }
         }
     }
 }
@@ -522,8 +531,8 @@ impl AuthRequest {
             }
         }
         if let Some(token) = fields.get("TOKEN").filter(|token| !token.is_empty()) {
-            let token = LoginToken::parse(token).ok_or(MessageError::BadField("TOKEN"))?;
-            return Ok(Self { credentials: Credentials::Token(token) });
+            let credentials = Self::parse_token(token).ok_or(MessageError::BadField("TOKEN"))?;
+            return Ok(Self { credentials });
         }
         let name = required(&fields, "NAME")?;
         if !name.iter().all(u8::is_ascii_graphic) {
@@ -531,6 +540,17 @@ impl AuthRequest {
         }
         let encoded_password = percent_decode(required(&fields, "PASS")?).ok_or(MessageError::BadField("PASS"))?;
         Ok(Self { credentials: Credentials::Password { name: name.to_vec(), encoded_password } })
+    }
+
+    /// A saved token, or a companion request: a token, `-` and a slot digit.
+    fn parse_token(text: &[u8]) -> Option<Credentials> {
+        match text {
+            [token @ .., b'-', slot] => Some(Credentials::Companion {
+                owner_token: LoginToken::parse(token)?,
+                slot: CompanionSlot::new(slot.checked_sub(b'0')?)?,
+            }),
+            token => LoginToken::parse(token).map(Credentials::Token),
+        }
     }
 }
 
@@ -1146,6 +1166,23 @@ SKU=PC\nSLUS=07604772/US\nSDKVERS=6.4.0.0\nBUILDDATE=\"Feb  2 2009\"\n\0";
         assert_eq!(AuthRequest::parse(&bad, &FieldLimits::default()), Err(MessageError::BadField("TOKEN")));
         let reply = AuthReply::LoggedIn { name: "R".into(), address: None, personas: vec!["R".into()], token: Some(token) };
         assert_eq!(reply.to_packet().body, format!("NAME=R\nPERSONAS=R\nTOKEN={hex}\n\0").into_bytes());
+    }
+
+    #[test]
+    fn auth_as_a_companion() {
+        let hex = "cd".repeat(32);
+        let parse = |token: &str| {
+            AuthRequest::parse(&Packet::new(AUTH, Tag::ZERO, format!("VERS=x\nTOKEN={token}\n\0").into_bytes()), &FieldLimits::default())
+        };
+        let request = parse(&format!("{hex}-3")).unwrap();
+        assert_eq!(
+            request.credentials,
+            Credentials::Companion { owner_token: LoginToken::parse(hex.as_bytes()).unwrap(), slot: CompanionSlot::new(3).unwrap() }
+        );
+        assert!(!format!("{request:?}").contains("cdcd"), "Debug must not show the token");
+        for bad in [format!("{hex}-1"), format!("{hex}-5"), format!("{hex}-x"), format!("{hex}2"), format!("{hex}--2"), "ab-2".into()] {
+            assert_eq!(parse(&bad), Err(MessageError::BadField("TOKEN")), "{bad}");
+        }
     }
 
     #[test]

@@ -98,6 +98,11 @@ Security therefore comes from what the **server** decides and checks.
    `auth` reply; the server stores only its hash, never the token. Each token signs in once: using
    it issues a new one and the old one stops working. Tokens expire after 30 days, an account keeps
    at most 4 (the oldest is dropped), and failed token logins are throttled like failed passwords.
+   Split screen adds the **companion login** (docs/SPLIT-SCREEN.md): `TOKEN=<token>-<n>` (n 2 to 4)
+   signs in to the token owner's companion account for player n, created on first use, and leaves
+   the owner's token unused, so the owner's next start still signs in. Companion accounts have no
+   usable password, cannot have companions of their own, and each owner has at most three.
+   Failed companion logins are throttled like failed token logins.
 8. Account and persona names are validated (length, character set, reserved words) on the server.
    Sign-up fields the server does not need (e-mail, birth date, gender) are checked for form and
    not stored.

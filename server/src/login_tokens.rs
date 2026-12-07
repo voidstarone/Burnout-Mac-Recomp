@@ -9,6 +9,8 @@
 //! BLAKE2s-256 hash is stored. A token signs in once ([`LoginTokenStore::redeem`]
 //! removes it), lives [`TOKEN_LIFETIME_SECS`], and an account keeps at most
 //! [`MAX_TOKENS_PER_ACCOUNT`]: issuing another drops the oldest.
+//! [`LoginTokenStore::owner`] reads a token without using it up, for the
+//! companion sign-in of split screen (crate::accounts, companion accounts).
 //!
 //! The store can be backed by a file, one token per line: hash (hex), user ID
 //! and expiry (Unix seconds), separated by spaces. It is rewritten whole
@@ -93,6 +95,10 @@ pub trait LoginTokenStore: Send + Sync {
     /// The token's account if it is known and not expired. The token is used
     /// up either way.
     fn redeem(&self, token: &LoginToken, now: u64) -> Option<UserId>;
+    /// The token's account if it is known and not expired, leaving the token
+    /// in place: a companion sign-in proves the owner without taking the
+    /// owner's own next sign-in away (docs/SPLIT-SCREEN.md).
+    fn owner(&self, token: &LoginToken, now: u64) -> Option<UserId>;
 }
 
 /// Tokens kept in memory, and saved to a file when opened with [`open`].
@@ -169,6 +175,11 @@ impl<E: Entropy + Send> LoginTokenStore for MemoryLoginTokens<E> {
             eprintln!("{e}");
         }
         (entry.expires > now).then_some(entry.user)
+    }
+
+    fn owner(&self, token: &LoginToken, now: u64) -> Option<UserId> {
+        let tokens = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
+        tokens.get(&token.hash()).filter(|entry| entry.expires > now).map(|entry| entry.user)
     }
 }
 
@@ -262,6 +273,17 @@ mod tests {
         assert_eq!(store.redeem(&token, 101), Some(user(1)));
         assert_eq!(store.redeem(&token, 102), None);
         assert_eq!(store.redeem(&LoginToken([0x77; TOKEN_LEN]), 102), None);
+    }
+
+    #[test]
+    fn owner_leaves_the_token_in_place() {
+        let store = MemoryLoginTokens::new(Counter(0));
+        let token = store.issue(user(1), 100).unwrap();
+        assert_eq!(store.owner(&token, 101), Some(user(1)));
+        assert_eq!(store.owner(&token, 101), Some(user(1)));
+        assert_eq!(store.owner(&token, 100 + TOKEN_LIFETIME_SECS), None);
+        assert_eq!(store.redeem(&token, 102), Some(user(1)));
+        assert_eq!(store.owner(&token, 102), None);
     }
 
     #[test]
