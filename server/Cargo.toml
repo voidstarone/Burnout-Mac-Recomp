@@ -1,0 +1,9 @@
+[package]
+name = "paradise-server"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Online server for the Burnout Paradise port (work in progress: protocol capture)"
+
+[dependencies]
+argon2 = { version = "0.5", default-features = false, features = ["alloc", "password-hash"] }

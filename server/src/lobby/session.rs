@@ -1,0 +1,480 @@
+//! The lobby server proper: the connection the game opens to the address
+//! `@dir` gave it.
+//!
+//! Observed client order: `addr`, `skey`, `news NAME=client.cfg`, all sent
+//! without waiting. The game reports the lobby as connected once the `news`
+//! reply arrives (0x0087C290) and sends `sele` to choose the lobby updates it
+//! wants. Then `acct` creates an account and `auth` logs in. Commands the
+//! session does not know yet are rejected, which closes the connection.
+//!
+//! The connection is plaintext on purpose: the game switches its RC4 stream
+//! cipher on only when the server answers `@tic` with a key (0x0087C668), and
+//! this server never does. Outside local test mode the whole connection is
+//! carried inside the runtime's TLS 1.3 tunnel (docs/ONLINE-SECURITY.md, rule 3).
+
+use super::connection::{Rejection, Responder};
+use super::password;
+use crate::accounts::{AccountError, AccountName, AccountStore, VerifiedAccount};
+use crate::throttle::LoginThrottle;
+use std::net::IpAddr;
+use std::sync::Arc;
+use super::fields::FieldLimits;
+use super::messages::{
+    AcctReply, AcctRequest, AddrRequest, AuthReply, AuthRequest, AUTH, PersReply, PersRequest, PERS, FgetReply, FgetRequest, FGET, NewsItemReply, BuddyTarget, ClientConfigReply, NewsRequest, SeleReply, SeleRequest, SkeyReply, SkeyRequest,
+    keepalive_ping, PingReply, RentRequest, SlstReply, PING, SlstRequest, RENT, UsldReply, UsldRequest, SLST, UserSettings, UssvRequest, WhoPush, ussv_reply, USLD, USSV, ACCT, ADDR, NEWS, SELE, SERVER_SKEY_LEN, SKEY,
+};
+use super::packet::Packet;
+use crate::random::Entropy;
+use crate::settings::UserSettingsStore;
+
+/// What the session has seen so far. Each handshake request is accepted once.
+#[derive(Clone, Copy, Debug, Default)]
+struct Handshake {
+    addr: bool,
+    skey: bool,
+    news: bool,
+}
+
+/// Most sign-up attempts on one connection (a taken name can be retried).
+const MAX_ACCT_ATTEMPTS: u32 = 5;
+/// Most login attempts on one connection; the throttle limits them across connections.
+const MAX_AUTH_ATTEMPTS: u32 = 5;
+
+/// What every lobby connection shares.
+#[derive(Clone)]
+pub struct LobbyServices {
+    pub accounts: Arc<dyn AccountStore>,
+    pub logins: Arc<LoginThrottle>,
+    /// Sent in news item 8.
+    pub buddy: BuddyTarget,
+    pub settings: Arc<dyn UserSettingsStore>,
+}
+
+/// Responder for one lobby connection.
+pub struct LobbySession<E: Entropy> {
+    entropy: E,
+    limits: FieldLimits,
+    services: LobbyServices,
+    peer: IpAddr,
+    handshake: Handshake,
+    /// The key sent in `skey`; the game encodes passwords with it.
+    server_key: Option<[u8; SERVER_SKEY_LEN]>,
+    acct_attempts: u32,
+    auth_attempts: u32,
+    /// The account this connection logged in to. Bound to this connection only (rule 7).
+    logged_in: Option<VerifiedAccount>,
+    /// The persona picked with `pers`.
+    persona: Option<String>,
+}
+
+impl<E: Entropy> LobbySession<E> {
+    pub fn new(entropy: E, limits: FieldLimits, services: LobbyServices, peer: IpAddr) -> Self {
+        Self {
+            entropy,
+            limits,
+            services,
+            peer,
+            handshake: Handshake::default(),
+            server_key: None,
+            acct_attempts: 0,
+            auth_attempts: 0,
+            logged_in: None,
+            persona: None,
+        }
+    }
+
+    /// The account logged in on this connection, if any.
+    pub fn account(&self) -> Option<&AccountName> {
+        self.logged_in.as_ref().map(|account| &account.name)
+    }
+
+    /// The persona picked on this connection, if any.
+    pub fn persona(&self) -> Option<&str> {
+        self.persona.as_deref()
+    }
+
+    /// `pers`: the only persona an account has is its own name. The reply is
+    /// followed by the user's own `+who` record.
+    fn pick_persona(&mut self, packet: &Packet) -> Result<Vec<Packet>, Rejection> {
+        let reject = |reason: &dyn std::fmt::Display| Rejection::new(packet.command, reason);
+        let account = self.logged_in.as_ref().ok_or_else(|| reject(&"not logged in"))?;
+        if self.persona.is_some() {
+            return Err(reject(&"persona already picked"));
+        }
+        let request = PersRequest::parse(packet, &self.limits).map_err(|e| reject(&e))?;
+        if !request.persona.eq_ignore_ascii_case(account.name.as_str().as_bytes()) {
+            return Err(reject(&"not one of the account's personas"));
+        }
+        let mut lobby_key = [0u8; 16];
+        self.entropy.fill(&mut lobby_key).map_err(|e| reject(&e))?;
+        let persona = account.name.as_str().to_owned();
+        let who = WhoPush { user_id: account.id.get(), persona: persona.clone() };
+        self.persona = Some(persona.clone());
+        Ok(vec![PersReply { persona, lobby_key }.to_packet(), who.to_packet()])
+    }
+
+    fn log_in(&mut self, packet: &Packet) -> Result<Vec<Packet>, Rejection> {
+        let reject = |reason: &dyn std::fmt::Display| Rejection::new(packet.command, reason);
+        if self.logged_in.is_some() {
+            return Err(reject(&"already logged in"));
+        }
+        self.auth_attempts += 1;
+        if self.auth_attempts > MAX_AUTH_ATTEMPTS {
+            return Err(reject(&"too many login attempts"));
+        }
+        let request = AuthRequest::parse(packet, &self.limits).map_err(|e| reject(&e))?;
+        let key = self.server_key.expect("handshake done, so skey was answered");
+        let address_key = format!("addr:{}", self.peer);
+        let Ok(name) = AccountName::parse(&request.name) else {
+            self.services.logins.record_failure(&[&address_key]);
+            return Ok(vec![AuthReply::Refused.to_packet()]);
+        };
+        let account_key = format!("acct:{}", name.as_str().to_ascii_lowercase());
+        let keys = [account_key.as_str(), address_key.as_str()];
+        if !self.services.logins.allowed(&keys) {
+            eprintln!("security: login refused, throttled: {} from {}", name.as_str(), self.peer);
+            return Ok(vec![AuthReply::Refused.to_packet()]);
+        }
+        let verified = password::decode(&key, &request.encoded_password)
+            .ok()
+            .and_then(|password| self.services.accounts.verify(&name, &password));
+        let Some(account) = verified else {
+            eprintln!("security: login failed: {} from {}", name.as_str(), self.peer);
+            self.services.logins.record_failure(&keys);
+            return Ok(vec![AuthReply::Refused.to_packet()]);
+        };
+        // Only the account's count is cleared: one good login must not reset
+        // the count for an address that has been guessing at other accounts.
+        self.services.logins.record_success(&[&account_key]);
+        let address = match self.peer {
+            IpAddr::V4(v4) => Some(v4),
+            IpAddr::V6(v6) => v6.to_ipv4_mapped(),
+        };
+        let personas = vec![account.name.as_str().to_owned()];
+        let reply = AuthReply::LoggedIn { name: account.name.as_str().to_owned(), address, personas };
+        self.logged_in = Some(account);
+        Ok(vec![reply.to_packet()])
+    }
+
+    fn create_account(&mut self, packet: &Packet) -> Result<Vec<Packet>, Rejection> {
+        let reject = |reason: &dyn std::fmt::Display| Rejection::new(packet.command, reason);
+        self.acct_attempts += 1;
+        if self.acct_attempts > MAX_ACCT_ATTEMPTS {
+            return Err(reject(&"too many sign-up attempts"));
+        }
+        let request = AcctRequest::parse(packet, &self.limits).map_err(|e| reject(&e))?;
+        let key = self.server_key.expect("handshake done, so skey was answered");
+        let reply = match (AccountName::parse(&request.name), password::decode(&key, &request.encoded_password)) {
+            (_, Err(_)) => AcctReply::BadPassword,
+            (Err(_), _) => AcctReply::BadName,
+            (Ok(name), Ok(password)) => match self.services.accounts.create(&name, &password) {
+                Ok(_) => AcctReply::Created { name: name.as_str().to_owned() },
+                Err(AccountError::NameTaken) => AcctReply::NameTaken,
+                Err(error @ AccountError::Internal(_)) => return Err(reject(&error)),
+            },
+        };
+        Ok(vec![reply.to_packet()])
+    }
+
+    /// `usld`: the logged-in user's settings, empty if never saved.
+    fn load_settings(&self, packet: &Packet) -> Result<Vec<Packet>, Rejection> {
+        let reject = |reason: &dyn std::fmt::Display| Rejection::new(packet.command, reason);
+        let account = self.logged_in.as_ref().ok_or_else(|| reject(&"not logged in"))?;
+        UsldRequest::parse(packet, &self.limits).map_err(|e| reject(&e))?;
+        let settings = match self.services.settings.load(account.id) {
+            // Stored bodies were checked when saved; check again in case the limits changed.
+            Some(body) => UserSettings::parse(&body, &self.limits).unwrap_or_else(|_| UserSettings::empty()),
+            None => UserSettings::empty(),
+        };
+        Ok(vec![UsldReply { settings }.to_packet()])
+    }
+
+    /// `ussv`: stores the logged-in user's settings.
+    fn save_settings(&self, packet: &Packet) -> Result<Vec<Packet>, Rejection> {
+        let reject = |reason: &dyn std::fmt::Display| Rejection::new(packet.command, reason);
+        let account = self.logged_in.as_ref().ok_or_else(|| reject(&"not logged in"))?;
+        let request = UssvRequest::parse(packet, &self.limits).map_err(|e| reject(&e))?;
+        self.services.settings.save(account.id, request.settings.as_bytes().to_vec());
+        Ok(vec![ussv_reply()])
+    }
+
+    /// True once `addr`, `skey` and `news` have all been answered.
+    pub fn handshake_done(&self) -> bool {
+        self.handshake.addr && self.handshake.skey && self.handshake.news
+    }
+
+    /// Marks a handshake step as seen; a repeat is rejected.
+    fn once(seen: &mut bool, packet: &Packet) -> Result<(), Rejection> {
+        if std::mem::replace(seen, true) {
+            Err(Rejection::new(packet.command, "repeated"))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl<E: Entropy> Responder for LobbySession<E> {
+    fn respond(&mut self, packet: &Packet) -> Result<Vec<Packet>, Rejection> {
+        let reject = |reason: &dyn std::fmt::Display| Rejection::new(packet.command, reason);
+        match packet.command {
+            ADDR => {
+                AddrRequest::parse(packet, &self.limits).map_err(|e| reject(&e))?;
+                Self::once(&mut self.handshake.addr, packet)?;
+                Ok(Vec::new())
+            }
+            SKEY => {
+                SkeyRequest::parse(packet, &self.limits).map_err(|e| reject(&e))?;
+                Self::once(&mut self.handshake.skey, packet)?;
+                let mut key = [0u8; SERVER_SKEY_LEN];
+                self.entropy.fill(&mut key).map_err(|e| reject(&e))?;
+                self.server_key = Some(key);
+                Ok(vec![SkeyReply { key }.to_packet()])
+            }
+            NEWS => {
+                match NewsRequest::parse(packet, &self.limits).map_err(|e| reject(&e))? {
+                    NewsRequest::ClientConfig => {
+                        Self::once(&mut self.handshake.news, packet)?;
+                        Ok(vec![ClientConfigReply::default().to_packet()])
+                    }
+                    NewsRequest::Item(item) => Ok(vec![NewsItemReply { item, buddy: self.services.buddy }.to_packet()]),
+                }
+            }
+            SELE if !self.handshake_done() => Err(reject(&"before the handshake")),
+            SELE => {
+                let accepted = SeleRequest::parse(packet, &self.limits).map_err(|e| reject(&e))?;
+                Ok(vec![SeleReply { accepted }.to_packet()])
+            }
+            ACCT if !self.handshake_done() => Err(reject(&"before the handshake")),
+            ACCT => self.create_account(packet),
+            AUTH if !self.handshake_done() => Err(reject(&"before the handshake")),
+            AUTH => self.log_in(packet),
+            PERS => self.pick_persona(packet),
+            FGET if self.persona.is_none() => Err(reject(&"no persona picked")),
+            FGET => {
+                let request = FgetRequest::parse(packet, &self.limits).map_err(|e| reject(&e))?;
+                Ok(vec![FgetReply { tag: request.tag }.to_packet()])
+            }
+            SLST if self.logged_in.is_none() => Err(reject(&"not logged in")),
+            SLST => {
+                SlstRequest::parse(packet, &self.limits).map_err(|e| reject(&e))?;
+                Ok(vec![SlstReply::default().to_packet()])
+            }
+            RENT if self.logged_in.is_none() => Err(reject(&"not logged in")),
+            RENT => Ok(vec![RentRequest::parse(packet, &self.limits).map_err(|e| reject(&e))?.reply()]),
+            PING => {
+                PingReply::parse(packet, &self.limits).map_err(|e| reject(&e))?;
+                Ok(Vec::new())
+            }
+            USLD => self.load_settings(packet),
+            USSV => self.save_settings(packet),
+            _ => Err(reject(&"unknown command")),
+        }
+    }
+
+    /// `~png` once the handshake is done; the game answers it.
+    fn keepalive(&self) -> Option<Packet> {
+        self.handshake_done().then(keepalive_ping)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lobby::packet::Tag;
+    use crate::accounts::MemoryAccounts;
+    use crate::lobby::messages::ACCT;
+    use crate::throttle::{SystemClock, ThrottlePolicy};
+    use crate::random::FixedEntropy;
+
+    fn services(accounts: Arc<dyn AccountStore>) -> LobbyServices {
+        let logins = LoginThrottle::new(ThrottlePolicy::default(), SystemClock);
+        LobbyServices {
+            accounts,
+            logins: Arc::new(logins),
+            buddy: BuddyTarget { address: std::net::Ipv4Addr::LOCALHOST, port: 13505 },
+            settings: Arc::new(crate::settings::MemorySettings::default()),
+        }
+    }
+
+    fn session() -> LobbySession<FixedEntropy> {
+        let accounts = Arc::new(MemoryAccounts::new(FixedEntropy(1)));
+        LobbySession::new(FixedEntropy(0xaa), FieldLimits::default(), services(accounts), PEER)
+    }
+
+    const PEER: IpAddr = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+
+    fn handshaken(accounts: Arc<dyn AccountStore>) -> LobbySession<FixedEntropy> {
+        handshaken_with(services(accounts))
+    }
+
+    fn handshaken_with(services: LobbyServices) -> LobbySession<FixedEntropy> {
+        let mut session = LobbySession::new(FixedEntropy(0xaa), FieldLimits::default(), services, PEER);
+        for packet in captured() {
+            session.respond(&packet).unwrap();
+        }
+        session
+    }
+
+    fn escaped_password(password_text: &[u8]) -> String {
+        password::encode(&[0xaa; SERVER_SKEY_LEN], password_text, b"pad")
+            .unwrap()
+            .iter()
+            .map(|&b| if b == b'"' || b == b'%' || b == b'=' || b >= 0x7f { format!("%{b:02x}") } else { (b as char).to_string() })
+            .collect()
+    }
+
+    fn auth(name: &str, password_text: &[u8]) -> Packet {
+        let body = format!("VERS=x\nSKU=PC\nNAME={name}\nMAIL=\nPASS=\"{}\"\n\0", escaped_password(password_text));
+        Packet::new(AUTH, Tag::ZERO, body.into_bytes())
+    }
+
+    #[test]
+    fn logs_in_with_the_right_password_only() {
+        let accounts: Arc<dyn AccountStore> = Arc::new(MemoryAccounts::new(FixedEntropy(1)));
+        handshaken(accounts.clone()).respond(&acct("Racer", b"hunter2")).unwrap();
+        let mut session = handshaken(accounts.clone());
+        assert_eq!(session.respond(&auth("Racer", b"wrong")).unwrap()[0], AuthReply::Refused.to_packet());
+        assert_eq!(session.respond(&auth("Nobody", b"hunter2")).unwrap()[0], AuthReply::Refused.to_packet());
+        let reply = session.respond(&auth("racer", b"hunter2")).unwrap();
+        assert_eq!(reply[0].code, Tag::ZERO);
+        assert_eq!(reply[0].body, b"NAME=Racer\nADDR=127.0.0.1\nPERSONAS=Racer\n\0");
+        assert_eq!(session.account().map(AccountName::as_str), Some("Racer"));
+        assert!(session.respond(&auth("Racer", b"hunter2")).is_err(), "second login on one connection");
+        let pers = |name: &str| Packet::new(PERS, Tag::ZERO, format!("PERS={name}\nMAC=$00\nCDEV=\n\0").into_bytes());
+        let reply = session.respond(&pers("racer")).unwrap();
+        assert!(reply[0].body.starts_with(b"PERS=Racer\nLKEY="));
+        assert_eq!(reply[1], WhoPush { user_id: 1, persona: "Racer".into() }.to_packet(), "own +who after pers");
+        let usld = Packet::new(USLD, Tag::ZERO, vec![0]);
+        assert_eq!(session.respond(&usld).unwrap()[0].body, [0]);
+        session.respond(&Packet::new(USSV, Tag::ZERO, b"TELE_NABL=1\n\0".to_vec())).unwrap();
+        assert_eq!(session.respond(&usld).unwrap()[0].body, b"TELE_NABL=1\n\0");
+        assert_eq!(session.persona(), Some("Racer"));
+        assert!(session.respond(&pers("Racer")).is_err(), "persona picked twice");
+    }
+
+    #[test]
+    fn persona_must_belong_to_the_account_and_needs_a_login() {
+        let accounts: Arc<dyn AccountStore> = Arc::new(MemoryAccounts::new(FixedEntropy(1)));
+        handshaken(accounts.clone()).respond(&acct("Racer", b"hunter2")).unwrap();
+        let pers = |name: &str| Packet::new(PERS, Tag::ZERO, format!("PERS={name}\n\0").into_bytes());
+        let mut session = handshaken(accounts);
+        assert!(session.respond(&pers("Racer")).is_err(), "before auth");
+        let mut session = handshaken(session.services.accounts.clone());
+        session.respond(&auth("Racer", b"hunter2")).unwrap();
+        assert!(session.respond(&pers("Other")).is_err());
+    }
+
+    #[test]
+    fn repeated_failures_lock_the_account_across_connections() {
+        let accounts: Arc<dyn AccountStore> = Arc::new(MemoryAccounts::new(FixedEntropy(1)));
+        handshaken(accounts.clone()).respond(&acct("Racer", b"hunter2")).unwrap();
+        let shared = services(accounts);
+        for _ in 0..ThrottlePolicy::default().free_failures {
+            handshaken_with(shared.clone()).respond(&auth("Racer", b"guess")).unwrap();
+        }
+        let reply = handshaken_with(shared).respond(&auth("Racer", b"hunter2")).unwrap();
+        assert_eq!(reply[0], AuthReply::Refused.to_packet(), "locked out even with the right password");
+    }
+
+    /// A sign-up with made-up details and `password` encoded under the key
+    /// FixedEntropy(0xaa) produces.
+    fn acct(name: &str, password_text: &[u8]) -> Packet {
+        let encoded = password::encode(&[0xaa; SERVER_SKEY_LEN], password_text, b"pad").unwrap();
+        let escaped: String = encoded
+            .iter()
+            .map(|&b| if b == b'"' || b == b'%' || b == b'=' || b >= 0x7f { format!("%{b:02x}") } else { (b as char).to_string() })
+            .collect();
+        let body = format!(
+            "VERS=x\nSKU=PC\nSLUS=07604772/US\nSDKVERS=6.4.0.0\nBUILDDATE=\"Feb  2 2009\"\nMAIL=a@example.org\nGEND=M\nSPAM=NN\nBORN=19900101\nFROM=GB\nLANG=EN\nLOGD=x\nENTL=1\nNAME={name}\nMAC=$8b2bb57db39b\nPASS=\"{escaped}\"\n\0"
+        );
+        Packet::new(ACCT, Tag::ZERO, body.into_bytes())
+    }
+
+    #[test]
+    fn creates_account_with_hashed_password() {
+        let accounts = Arc::new(MemoryAccounts::new(FixedEntropy(1)));
+        let mut session = handshaken(accounts.clone());
+        let reply = session.respond(&acct("Racer", b"hunter2")).unwrap();
+        assert_eq!(reply[0], AcctReply::Created { name: "Racer".into() }.to_packet());
+        let name = AccountName::parse(b"Racer").unwrap();
+        let key = [0xaa; SERVER_SKEY_LEN];
+        let check = |text: &[u8]| password::decode(&key, &password::encode(&key, text, b"p").unwrap()).unwrap();
+        assert!(accounts.verify(&name, &check(b"hunter2")).is_some());
+        assert!(accounts.verify(&name, &check(b"hunter3")).is_none());
+    }
+
+    #[test]
+    fn acct_reports_taken_and_bad_names() {
+        let accounts: Arc<dyn AccountStore> = Arc::new(MemoryAccounts::new(FixedEntropy(1)));
+        handshaken(accounts.clone()).respond(&acct("Racer", b"one")).unwrap();
+        let mut session = handshaken(accounts);
+        assert_eq!(session.respond(&acct("racer", b"two")).unwrap()[0], AcctReply::NameTaken.to_packet());
+        assert_eq!(session.respond(&acct("Admin", b"two")).unwrap()[0], AcctReply::BadName.to_packet());
+        assert_eq!(session.respond(&acct("x", b"two")).unwrap()[0], AcctReply::BadName.to_packet());
+    }
+
+    #[test]
+    fn acct_attempts_are_limited_and_need_the_handshake() {
+        assert!(session().respond(&acct("Racer", b"pw")).is_err());
+        let mut session = handshaken(Arc::new(MemoryAccounts::new(FixedEntropy(1))));
+        for _ in 0..MAX_ACCT_ATTEMPTS {
+            session.respond(&acct("x", b"pw")).unwrap();
+        }
+        assert!(session.respond(&acct("x", b"pw")).is_err());
+    }
+
+    /// The game's three handshake packets, as captured.
+    fn captured() -> [Packet; 3] {
+        [
+            Packet::new(ADDR, Tag::ZERO, b"ADDR=127.0.0.1\nPORT=53805\n\0".to_vec()),
+            Packet::new(SKEY, Tag::ZERO, b"SKEY=$5075626c6963204b6579\n\0".to_vec()),
+            Packet::new(NEWS, Tag::ZERO, b"NAME=client.cfg\0".to_vec()),
+        ]
+    }
+
+    #[test]
+    fn answers_captured_handshake() {
+        let mut session = session();
+        let [addr, skey, news] = captured();
+        assert_eq!(session.respond(&addr), Ok(vec![]));
+        let skey_reply = session.respond(&skey).unwrap();
+        assert_eq!(skey_reply[0].command, SKEY);
+        assert_eq!(skey_reply[0].body, b"SKEY=$aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n\0");
+        assert!(!session.handshake_done());
+        let news_reply = session.respond(&news).unwrap();
+        assert_eq!((news_reply[0].command, news_reply[0].code), (NEWS, Tag::ZERO));
+        assert!(session.handshake_done());
+    }
+
+    #[test]
+    fn sele_is_answered_after_the_handshake_only() {
+        let sele = Packet::new(SELE, Tag::ZERO, b"MYGAME=1 STATS=500\0".to_vec());
+        assert!(session().respond(&sele).is_err());
+        let mut session = session();
+        for packet in captured() {
+            session.respond(&packet).unwrap();
+        }
+        let reply = session.respond(&sele).unwrap();
+        assert_eq!(reply[0].body, b"MYGAME=1\nSTATS=500\nMORE=0\n\0");
+        assert!(session.respond(&sele).is_ok(), "selections may change later");
+    }
+
+    #[test]
+    fn rejects_repeats_and_unknown_commands() {
+        for packet in captured() {
+            let mut session = session();
+            session.respond(&packet).unwrap();
+            assert!(session.respond(&packet).is_err(), "{} twice", packet.command);
+        }
+        let auth = Packet::new(Tag::new(b"auth"), Tag::ZERO, b"\0".to_vec());
+        assert!(session().respond(&auth).is_err());
+    }
+
+    #[test]
+    fn rejects_invalid_request_without_marking_it_seen() {
+        let mut session = session();
+        let bad = Packet::new(SKEY, Tag::ZERO, b"SKEY=nothex\n\0".to_vec());
+        assert!(session.respond(&bad).is_err());
+        assert!(session.respond(&captured()[1]).is_ok());
+    }
+}
