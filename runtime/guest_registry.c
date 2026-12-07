@@ -240,9 +240,13 @@ int gwr_query(GuestRegistry *registry,GuestMemory *memory,uint32_t teb,uint32_t 
     (void)reserved;
     if(!registry || !memory || !status)return GM_UNSUPPORTED;
     OpenKey *key=find_open(registry,handle);
-    if(!key)return GM_UNSUPPORTED;
-    char requested[GR_PATH_MAX];
     int rc;
+    if(!key){   /* NULL or stale handle (e.g. after a failed open): Windows answers ERROR_INVALID_HANDLE */
+        if((rc=write_error(memory,teb,GWR_ERROR_INVALID_HANDLE)))return rc;
+        *status=GWR_ERROR_INVALID_HANDLE;
+        return GM_OK;
+    }
+    char requested[GR_PATH_MAX];
     if(!name)requested[0]=0;
     else if((rc=read_wide(memory,name,requested,sizeof(requested))))return rc;
     const GuestRegistryValue *entry=NULL;
@@ -306,7 +310,11 @@ int gwr_close(GuestRegistry *registry,GuestMemory *memory,uint32_t teb,uint32_t 
         return GM_OK;
     }
     OpenKey *key=find_open(registry,handle);
-    if(!key)return GM_UNSUPPORTED;
+    if(!key){   /* as gwr_query */
+        if((rc=write_error(memory,teb,GWR_ERROR_INVALID_HANDLE)))return rc;
+        *status=GWR_ERROR_INVALID_HANDLE;
+        return GM_OK;
+    }
     uint32_t index=(uint32_t)(key-registry->open);
     memmove(&registry->open[index],&registry->open[index+1],
             (size_t)(registry->open_count-index-1)*sizeof(OpenKey));

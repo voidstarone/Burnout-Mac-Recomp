@@ -163,6 +163,7 @@ again):
 | `PORT_GAMEPAD=0` | translate the pad to keys instead of native XInput |
 | `PORT_MOD_ROOT=0` | disable the `port-mods` overlay (Remastered vehicles) |
 | `PORT_ONLINE_ERROR=1` | show the "connection problem" message instead of confirming it |
+| `PORT_ONLINE_SERVER=<host>` | work in progress: send EA host names to the project's own server (`server/`); unencrypted development transport, loopback/private IP only; see [docs/ONLINE-SECURITY.md](docs/ONLINE-SECURITY.md) |
 
 ## For developers
 

@@ -9,6 +9,8 @@ extern const OrigBridge orig_bridges[];
 extern const uint32_t orig_bridge_count;
 extern const OrigBridge orig_winsock_bridges[];   /* runtime/orig_winsock.c */
 extern const uint32_t orig_winsock_bridge_count;
+extern const OrigBridge orig_sspi_bridges[];      /* runtime/orig_sspi.c */
+extern const uint32_t orig_sspi_bridge_count;
 /* Exports a feature probe (GetProcAddress) is told do not exist on this
  * platform -- the answer Windows itself gives where the feature is missing.
  * Each entry is a documented decision, not a guess. */

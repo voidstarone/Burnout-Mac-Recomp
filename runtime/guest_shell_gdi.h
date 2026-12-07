@@ -10,7 +10,7 @@
 /* shell32 / gdi32 / imm32 / powrprof / dbghelp bridges.
  *
  * shell32
- *   - SHGetFolderPathW, SHGetSpecialFolderPathA/W: the CSIDL table is projected
+ *   - SHGetFolderPathA/W, SHGetSpecialFolderPathA/W: the CSIDL table is projected
  *     onto the *same* guest paths that runtime/guest_path_map.c maps, so a save
  *     written through C:\Users\Player\Documents lands in the port user root.
  *     An unmapped CSIDL is the documented E_INVALIDARG (W) / FALSE (A/W), never
@@ -150,6 +150,8 @@ const char *gsg_last_log(const GuestShellGdi *);
 const char *gsg_stop_name(int code);
 
 /* --- shell32 ----------------------------------------------------------- */
+int gsg_sh_get_folder_path_a(GuestShellGdi *, const uint32_t *args,
+                             uint32_t *result);
 int gsg_sh_get_folder_path_w(GuestShellGdi *, const uint32_t *args,
                              uint32_t *result);
 int gsg_sh_get_special_folder_path_a(GuestShellGdi *, const uint32_t *args,

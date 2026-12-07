@@ -33,6 +33,14 @@ void d3d9t_init(uint8_t *flat);
  * headless size record on the host).  May be called again when the surface
  * changes. */
 void d3d9t_set_native_window(void *native_window, int width, int height);
+/* Display the game enumerates (macOS host): the desktop size and `count`
+ * width/height pairs in `sizes`. Without it the window size is the only mode. */
+void d3d9t_set_display_modes(uint32_t desktop_width, uint32_t desktop_height,
+                             const uint32_t *sizes, uint32_t count);
+/* Called on the game thread after CreateDevice/Reset with the back buffer size
+ * the game renders at. */
+void d3d9t_set_backbuffer_listener(void (*listener)(void *context, int width, int height),
+                                   void *context);
 
 /* d3d9.dll!Direct3DCreate9: returns the guest IDirect3D9* (0 on failure). */
 uint32_t d3d9t_direct3d_create9(uint32_t sdk_version);

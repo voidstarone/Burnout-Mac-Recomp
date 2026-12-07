@@ -142,6 +142,18 @@ int mac_cond_timedwait(pthread_cond_t *cond, pthread_mutex_t *mutex,
     return pthread_cond_timedwait(cond, mutex, &wall);
 }
 
+/* --- socket: Linux type flags -------------------------------------------- */
+int port_mac_socket(int domain, int type, int protocol) {
+    int fd = (socket)(domain, type & ~SOCK_CLOEXEC, protocol);   /* parenthesised: the real function */
+    if (fd >= 0 && (type & SOCK_CLOEXEC) && fcntl(fd, F_SETFD, FD_CLOEXEC) != 0) {
+        int saved = errno;
+        close(fd);
+        errno = saved;
+        return -1;
+    }
+    return fd;
+}
+
 /* --- accept4: accept + close-on-exec flag ------------------------------ */
 int accept4(int sockfd, struct sockaddr *addr, socklen_t *addrlen, int flags) {
     int fd = accept(sockfd, addr, addrlen);

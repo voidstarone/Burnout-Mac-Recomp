@@ -47,7 +47,7 @@ enum {
 enum {
     ERROR_INVALID_FUNCTION_ = 1, ERROR_NOT_ENOUGH_MEMORY_ = 8,
     ERROR_INVALID_PARAMETER_ = 87, ERROR_INVALID_WINDOW_HANDLE_ = 1400,
-    ERROR_CANNOT_FIND_WND_CLASS_ = 1407, ERROR_CLASS_ALREADY_EXISTS_ = 1410
+    ERROR_TLW_WITH_WSCHILD_ = 1406, ERROR_CANNOT_FIND_WND_CLASS_ = 1407, ERROR_CLASS_ALREADY_EXISTS_ = 1410
 };
 /* Window frame metrics of the modelled surface. A fullscreen game window has
  * no frame; the border/caption values below are only used by
@@ -79,6 +79,13 @@ typedef struct {
     char title[GU_WINDOW_TEXT_MAX];
 } GuWindow;
 
+/* A queued key-down and the character it types (see GU_INPUT_TEXT). */
+#define GU_TYPED_KEYS 64u
+typedef struct {
+    uint8_t vk;
+    uint8_t character;
+} GuTypedKey;
+
 struct GuestUser32 {
     GuestMemory *memory;
     uint32_t teb;
@@ -100,6 +107,12 @@ struct GuestUser32 {
     uint32_t cursor;
     char last_message_box[GU_WINDOW_TEXT_MAX];
     uint32_t metrics_calls;
+    /* Typed characters from GU_INPUT_TEXT. next_char holds the character for a
+     * virtual key until its key-down is queued; the key-down then moves it to
+     * the typed ring, which TranslateMessage consumes in order. */
+    uint8_t next_char[256];
+    GuTypedKey typed[GU_TYPED_KEYS];
+    uint32_t typed_head, typed_count;
 };
 
 static void put32(uint8_t *b, uint32_t value) {
@@ -443,7 +456,26 @@ static int create_window(GuestUser32 *u, const uint32_t *args, uint32_t *result,
     uint32_t x = args[4], y = args[5], w = args[6], h = args[7];
     uint32_t parent = args[8], menu = args[9], instance = args[10];
     uint32_t param = args[11];
-    if (parent || (style & WS_CHILD_)) return GU_STOP_CHILD_WINDOW;
+    if (parent || (style & WS_CHILD_)) {
+        /* Child windows are not modelled. Requests Windows itself refuses fail
+         * with its error; any other fails as if out of resources, which the
+         * game handles: its embedded web browser (an ATL `AtlAxWin80` control
+         * on the main window, created after the online login) backs out. */
+        int index = 0;
+        int found = find_class(u, class_name, wide, &index);
+        if (found != 0 && found != 1) return found;
+        uint32_t error = found ? ERROR_CANNOT_FIND_WND_CLASS_
+                       : !parent ? ERROR_TLW_WITH_WSCHILD_ : ERROR_NOT_ENOUGH_MEMORY_;
+        if (error == ERROR_NOT_ENOUGH_MEMORY_) {
+            char name[64] = "?";
+            if (class_name >= 0x10000u)
+                (void)(wide ? read_wide(u, class_name, name, sizeof(name)) : read_ansi(u, class_name, name, sizeof(name)));
+            fprintf(stderr, "PORT_NOTE CreateWindowEx: child window of class '%s' (parent 0x%X) not supported -> NULL, ERROR_NOT_ENOUGH_MEMORY\n",
+                    name, parent);
+        }
+        int rc = last_error(u, error); if (rc) return rc;
+        *result = 0; return 0;
+    }
     if (u->window.used) return GU_STOP_SECOND_WINDOW;
     if (!u->surface_w || !u->surface_h) return GU_STOP_NO_SURFACE;
     if (!u->call) return GU_STOP_NO_GUEST_CALL;
@@ -924,8 +956,37 @@ int gu_get_message_a(GuestUser32 *u, const uint32_t *args, uint32_t *result) {
 int gu_get_message_w(GuestUser32 *u, const uint32_t *args, uint32_t *result) {
     return peek_or_get(u, args, result, 1, 1);
 }
-/* Virtual key -> ASCII for the printable range only (no keyboard layout, no
- * dead keys, no IME). TranslateMessage returns 0 for everything else. */
+/* Records the character a queued key-down types; the oldest entry is
+ * dropped when the ring is full (key-downs the game never translated). */
+static void typed_push_locked(GuestUser32 *u, uint32_t vk) {
+    uint8_t character = u->next_char[vk & 0xffu];
+    if (!character) return;
+    u->next_char[vk & 0xffu] = 0;
+    if (u->typed_count == GU_TYPED_KEYS) {
+        u->typed_head = (u->typed_head + 1) % GU_TYPED_KEYS;
+        u->typed_count--;
+    }
+    GuTypedKey *slot = &u->typed[(u->typed_head + u->typed_count) % GU_TYPED_KEYS];
+    slot->vk = (uint8_t)vk;
+    slot->character = character;
+    u->typed_count++;
+}
+/* The character recorded for the oldest queued key-down of vk. Entries for
+ * older key-downs of other keys were never translated and are dropped. */
+static int typed_take_locked(GuestUser32 *u, uint32_t vk, uint32_t *character) {
+    while (u->typed_count) {
+        GuTypedKey entry = u->typed[u->typed_head];
+        u->typed_head = (u->typed_head + 1) % GU_TYPED_KEYS;
+        u->typed_count--;
+        if (entry.vk == (vk & 0xffu)) {
+            *character = entry.character;
+            return 1;
+        }
+    }
+    return 0;
+}
+/* Fallback when the host sent no GU_INPUT_TEXT: virtual key -> ASCII for the
+ * printable range only (US layout, Shift ignored, no dead keys, no IME). */
 static int key_to_char(uint32_t vk, uint32_t *character) {
     if (vk >= 'A' && vk <= 'Z') { *character = vk; return 1; }
     if (vk >= '0' && vk <= '9') { *character = vk; return 1; }
@@ -957,7 +1018,16 @@ int gu_translate_message(GuestUser32 *u, const uint32_t *args, uint32_t *result)
     if (rc) return rc;
     uint32_t character = 0;
     if (message.message == WM_KEYDOWN_ || message.message == WM_SYSKEYDOWN_) {
-        if (key_to_char(message.wparam, &character)) {
+        pthread_mutex_lock(&u->lock);
+        int typed = typed_take_locked(u, message.wparam, &character);
+        pthread_mutex_unlock(&u->lock);
+        int mapped = typed || key_to_char(message.wparam, &character);
+        static int trace = -1;
+        if (trace < 0) trace = getenv("PORT_TRACE_INPUT") ? 1 : 0;
+        if (trace)
+            fprintf(stderr, "PORT_INPUT TranslateMessage vk=0x%02X -> %s 0x%02X\n",
+                    message.wparam, typed ? "typed" : mapped ? "table" : "none", character);
+        if (mapped) {
             uint32_t translated = message.message == WM_SYSKEYDOWN_
                                       ? WM_SYSCHAR_ : WM_CHAR_;
             pthread_mutex_lock(&u->lock);
@@ -1073,6 +1143,12 @@ int gu_post_host_input(GuestUser32 *u, const GuHostInput *input) {
     case GU_INPUT_KEY_DOWN:
         full |= queue_push_locked(u, hwnd, WM_KEYDOWN_, input->code,
                                   1u | (input->code << 16));
+        if (!full) typed_push_locked(u, input->code);
+        break;
+    case GU_INPUT_TEXT:
+        if (input->x < 256u && input->code >= 0x20u && input->code <= 0xffu &&
+            input->code != 0x7fu)
+            u->next_char[input->x] = (uint8_t)input->code;
         break;
     case GU_INPUT_KEY_UP:
         full |= queue_push_locked(u, hwnd, WM_KEYUP_, input->code,

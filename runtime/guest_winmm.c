@@ -955,6 +955,29 @@ int gwm_wave_in_start(GuestWinmm *wmm, const uint32_t *args, uint32_t *result) {
     *result = GWM_MMSYSERR_NODRIVER;
     return GM_OK;
 }
+/* No capture device: the online voice-chat setup counts devices first and
+ * skips capture when there are none. */
+int gwm_wave_in_get_num_devs(GuestWinmm *wmm, const uint32_t *args,
+                             uint32_t *result) {
+    (void)args;
+    if (!wmm || !result) return GU_STOP_WMM_BAD_ARGS;
+    *result = 0;
+    return GM_OK;
+}
+int gwm_wave_in_get_dev_caps_a(GuestWinmm *wmm, const uint32_t *args,
+                               uint32_t *result) {
+    if (!wmm || !args || !result) return GU_STOP_WMM_BAD_ARGS;
+    *result = GWM_MMSYSERR_BADDEVICEID;
+    return GM_OK;
+}
+/* waveInStop, waveInReset, waveInUnprepareHeader, waveInGetPosition: no
+ * device was ever opened, so there is nothing to act on. */
+int gwm_wave_in_no_device(GuestWinmm *wmm, const uint32_t *args,
+                          uint32_t *result) {
+    if (!wmm || !args || !result) return GU_STOP_WMM_BAD_ARGS;
+    *result = GWM_MMSYSERR_NODRIVER;
+    return GM_OK;
+}
 
 /* --- registration list -------------------------------------------------- */
 #define GWM_ARGS(n) ((n) * 4u)
@@ -991,7 +1014,14 @@ const GuestWinmmExport winmm_exports[] = {
     { "winmm.dll", "waveOutGetPosition", GWM_ARGS(3),
       gwm_wave_out_get_position },
     { "winmm.dll", "waveInAddBuffer", GWM_ARGS(3), gwm_wave_in_add_buffer },
-    { "winmm.dll", "waveInStart", GWM_ARGS(1), gwm_wave_in_start }
+    { "winmm.dll", "waveInStart", GWM_ARGS(1), gwm_wave_in_start },
+    { "winmm.dll", "waveInGetNumDevs", GWM_ARGS(0), gwm_wave_in_get_num_devs },
+    { "winmm.dll", "waveInGetDevCapsA", GWM_ARGS(3),
+      gwm_wave_in_get_dev_caps_a },
+    { "winmm.dll", "waveInStop", GWM_ARGS(1), gwm_wave_in_no_device },
+    { "winmm.dll", "waveInReset", GWM_ARGS(1), gwm_wave_in_no_device },
+    { "winmm.dll", "waveInUnprepareHeader", GWM_ARGS(3), gwm_wave_in_no_device },
+    { "winmm.dll", "waveInGetPosition", GWM_ARGS(3), gwm_wave_in_no_device }
 };
 const uint32_t winmm_export_count =
     (uint32_t)(sizeof(winmm_exports) / sizeof(winmm_exports[0]));

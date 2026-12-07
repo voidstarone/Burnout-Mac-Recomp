@@ -31,10 +31,15 @@ int clock_nanosleep(clockid_t clock_id, int flags,
  * guest's GlobalMemoryStatusEx projection. */
 #define _SC_AVPHYS_PAGES _SC_PHYS_PAGES
 
-/* SOCK_CLOEXEC exists on Linux only; the same bit value as Linux's. */
+/* SOCK_CLOEXEC exists on Linux only; the same bit value as Linux's. Darwin's
+ * socket() rejects the unknown type bit (every socket failed, so Winsock
+ * reported WSASYSNOTREADY), so socket() goes through port_mac_socket, which
+ * strips the bit and sets FD_CLOEXEC with fcntl instead. */
 #ifndef SOCK_CLOEXEC
 #define SOCK_CLOEXEC 0x10000000
 #endif
+int port_mac_socket(int domain, int type, int protocol);
+#define socket(domain, type, protocol) port_mac_socket(domain, type, protocol)
 
 /* Darwin's getrusage has no RUSAGE_THREAD; mac_getrusage serves it from the
  * Mach per-thread accounting and forwards everything else. */

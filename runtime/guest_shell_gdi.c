@@ -334,8 +334,8 @@ static int folder_path(GuestShellGdi *sg, const char *guest, uint32_t create) {
     /* CSIDL_FLAG_CREATE only creates; an existing directory is not an error. */
     return GM_OK;
 }
-int gsg_sh_get_folder_path_w(GuestShellGdi *sg, const uint32_t *args,
-                             uint32_t *result) {
+static int get_folder_path(GuestShellGdi *sg, const uint32_t *args,
+                           uint32_t *result, uint32_t wide) {
     if (!sg || !args || !result) return GU_STOP_GSG_BAD_ARGS;
     uint32_t csidl = args[1];
     uint32_t token = args[2];
@@ -349,11 +349,20 @@ int gsg_sh_get_folder_path_w(GuestShellGdi *sg, const uint32_t *args,
     if (!guest) { *result = GSG_E_INVALIDARG; return GM_OK; }
     int rc = folder_path(sg, guest, csidl & GSG_CSIDL_FLAG_CREATE);
     if (rc) return rc;
-    rc = write_utf16(sg->memory, args[4], guest, GSG_MAX_PATH);
-    if (rc == GM_UNSUPPORTED) { *result = GSG_E_INVALIDARG; return GM_OK; }
+    rc = wide ? write_utf16(sg->memory, args[4], guest, GSG_MAX_PATH)
+              : write_ansi(sg, args[4], guest, GSG_MAX_PATH);
+    if (rc == GM_UNSUPPORTED || rc == GU_STOP_GSG_PATH_TOO_LONG) { *result = GSG_E_INVALIDARG; return GM_OK; }
     if (rc) return rc;
     *result = GSG_S_OK;
     return GM_OK;
+}
+int gsg_sh_get_folder_path_a(GuestShellGdi *sg, const uint32_t *args,
+                             uint32_t *result) {
+    return get_folder_path(sg, args, result, 0);
+}
+int gsg_sh_get_folder_path_w(GuestShellGdi *sg, const uint32_t *args,
+                             uint32_t *result) {
+    return get_folder_path(sg, args, result, 1);
 }
 static int special_folder(GuestShellGdi *sg, const uint32_t *args,
                           uint32_t *result, uint32_t wide) {
@@ -808,6 +817,8 @@ int gsg_stack_walk64(GuestShellGdi *sg, const uint32_t *args,
 /* --- registration lists ------------------------------------------------- */
 #define GSG_ARGS(n) ((n) * 4u)
 const GuestShellGdiExport shell32_exports[] = {
+    { "shell32.dll", "SHGetFolderPathA", GSG_ARGS(5),
+      gsg_sh_get_folder_path_a },
     { "shell32.dll", "SHGetFolderPathW", GSG_ARGS(5),
       gsg_sh_get_folder_path_w },
     { "shell32.dll", "SHGetSpecialFolderPathA", GSG_ARGS(4),

@@ -37,6 +37,7 @@
  * call chain.
  */
 #define _GNU_SOURCE
+#include "port_online.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <stdatomic.h>
@@ -64,6 +65,7 @@
 #include "guest_path_map.h"
 #include "port_short_video.h"
 #include "port_webcam.h"
+#include "port_dlc.h"
 #include "guest_file_api.h"
 #include "guest_peb.h"
 #include "guest_process_heap.h"
@@ -1259,9 +1261,10 @@ int port_is_added_vehicle(uint32_t lo, uint32_t hi);
 int port_guest_stdcall(uint32_t va, const uint32_t *args, uint32_t count, uint32_t *result);
 
 static const uint32_t g_ub_override_vas[] = {
+    0x00868A40u, /* online-ssl-takeover (ProtoSSLConnect) */
     0x005E9980u, /* skip-online-login */
     0x005D2490u, /* skip-online-error (when called from 0x005EC101) */
-    0x0050C280u, /* grant-added-vehicles */
+    0x0050C280u, /* grant-added-vehicles, own-dlc-car-packs */
     0x006FC030u, /* added-vehicles-no-pack */
     PWC_OPEN_VA, /* webcam: open the platform camera (runtime/port_webcam.h) */
     PWC_GET_FRAME_VA, /* webcam: copy the newest camera frame */
@@ -1349,6 +1352,17 @@ int ub_jit_try_host(uint32_t va, uint32_t expected_ret, uint32_t *next_va, int *
         }
     }
     /* 4. Behavioral port patches (mirrors tools/port_patches.py without modifying game binaries) */
+    if (va == 0x00868A40u) {                /* online-ssl-takeover: ProtoSSLConnect, iSecure in EAX */
+        uint32_t address = MEM32(g_esp + 4u), ret = MEM32(g_esp);
+        if (g_eax && address && port_online_takes_over_ssl((const char *)g_flat + address)) {
+            fprintf(stderr, "PORT_NET ProtoSSL connect to '%.64s': the game's SSL 3.0 is switched off, the port carries the connection\n",
+                    (const char *)g_flat + address);
+            g_eax = 0;
+        }
+        ub_jit_run_unwrapped(&g_cpu_tls, (size_t)g_flat, 0x00868A40u, ret);
+        *next_va = ret;
+        return 1;
+    }
     if (va == 0x005E9980u && port_skip_online_login) {
         uint32_t self = g_esi, saved_edi = g_edi;
         uint32_t args[3] = {
@@ -1372,6 +1386,7 @@ int ub_jit_try_host(uint32_t va, uint32_t expected_ret, uint32_t *next_va, int *
         return 1;
     }
     if (va == 0x0050C280u) {
+        port_dlc_own_car_packs();   /* own-dlc-car-packs */
         const uint32_t *ids = NULL;
         int n = port_added_vehicles(&ids);
         if (n > 0) {
@@ -1519,8 +1534,34 @@ static int user32_guest_call(void *context, uint32_t address, const uint32_t *ar
     return port_guest_stdcall(address, args, count, result) ? GM_UNSUPPORTED : 0;
 }
 
+/* MS_VC_EXCEPTION: the Visual C++ way to name a thread is to raise this code
+ * for an attached debugger, inside __try/__except so it is harmless without
+ * one. The port answers as that debugger: it takes the name (logged with
+ * PORT_TRACE_SEH) and lets RaiseException return, as Windows does when the
+ * debugger handles the exception. The game's own handlers never run for it,
+ * so naming a thread cannot fail on a handler-chain detail. */
+#define MS_VC_EXCEPTION 0x406D1388u
+static int seh_thread_name(const uint32_t *a) {
+    if (a[0] != MS_VC_EXCEPTION || !a[3] || a[2] < 3u) return 0;
+    uint32_t info[3];                                   /* dwType, szName, dwThreadID */
+    memcpy(info, g_flat + a[3], sizeof info);
+    if (info[0] != 0x1000u) return 0;
+    if (getenv("PORT_TRACE_SEH")) {
+        char name[64] = "";
+        if (info[1]) {
+            const char *text = (const char *)(g_flat + info[1]);
+            size_t n = 0;
+            while (n < sizeof name - 1 && text[n] >= 0x20 && text[n] < 0x7F) { name[n] = text[n]; n++; }
+            name[n] = 0;
+        }
+        fprintf(stderr, "PORT_SEH thread name tid=0x%08X '%s'\n", info[2], name);
+    }
+    return 1;
+}
+
 int static_raise_exception(const uint32_t *a, uint32_t *r) {
     (void)r;
+    if (seh_thread_name(a)) return GM_OK;
     uint32_t esp0 = g_esp, ret_va = 0;
     memcpy(&ret_va, g_flat + esp0, 4);
     uint32_t rec = (esp0 - 0x60u) & ~3u, ctx = rec - 0x2D0u, dc = ctx - 16u, sp = dc - 16u;
@@ -1600,7 +1641,11 @@ int static_rtl_unwind(const uint32_t *a, uint32_t *r) {
     return GM_OK;
 }
 #else
-int static_raise_exception(const uint32_t *a, uint32_t *r) { (void)r; named_stop("seh-not-in-pf-engine", "kernel32.dll", "RaiseException", a[0]); }
+int static_raise_exception(const uint32_t *a, uint32_t *r) {
+    (void)r;
+    if (a[0] == 0x406D1388u) return GM_OK;          /* MS_VC_EXCEPTION: thread name for a debugger (see above) */
+    named_stop("seh-not-in-pf-engine", "kernel32.dll", "RaiseException", a[0]);
+}
 int static_rtl_unwind(const uint32_t *a, uint32_t *r) { (void)r; named_stop("seh-not-in-pf-engine", "kernel32.dll", "RtlUnwind", a[0]); }
 #endif
 
@@ -1736,8 +1781,103 @@ static void *find_thread(void *arg) {
     fprintf(stderr, "PORT_FIND done\n");
     return NULL;
 }
+/* Host only, debugging: PORT_WATCH_QOS=1 follows the DirtySock QoS module
+ * (QosApi, 0x00874220..0x00875900). The module keeps the last HTTP reply at
+ * +0x94, so it is found by scanning for the start of the server's XML; then
+ * the fields the state machine (0x008750E0) reads are printed when they change:
+ * module +0x498 (HTTP busy), +0x600.. (firewall reply), +0x61C (firetype);
+ * first node (+0x5FC): +0x1B0, +0x1B4 state, +0x1B8 probesize, +0x1BC sent,
+ * +0x1C0 numprobes, +0x1C4.., +0x1CC request id, +0x1D8 done, +0x1DC pings;
+ * node +4 is the result: +0x128 flags, +0x120. */
+static uint32_t qos_rd(uint32_t va) {
+    uint32_t v = 0;
+    if (va >= 0x00400000u && va < 0x60000000u - 4) memcpy(&v, g_flat + va, 4);   /* image data and heap */
+    return v;
+}
+static void *qos_watch_thread(void *arg) {
+    (void)arg;
+    static const char pat[] = "<qos>\n<numprobes>";   /* the server sends one element a line */
+    uint32_t module = 0, last[24] = {0};
+    for (;;) {
+        sleep(module ? 0 : 2);
+        if (!g_flat) continue;
+        if (!module) {
+            for (uint32_t va = 0x01000000u; va < 0x60000000u - sizeof pat; ) {
+                uint8_t *p = memmem(g_flat + va, (size_t)(0x60000000u - va), pat, sizeof pat - 1);
+                if (!p) break;
+                uint32_t hit = (uint32_t)(p - g_flat);
+                /* The other copy is the whole HTTP response, headers first. */
+                if (hit >= 4 && memcmp(g_flat + hit - 4, "\r\n\r\n", 4) && !(hit & 3u)) { module = hit - 0x94u; break; }
+                va = hit + 1;
+            }
+            if (module) fprintf(stderr, "PORT_QOS module at 0x%08X\n", module);
+            continue;
+        }
+        usleep(20000);
+        uint32_t node = qos_rd(module + 0x5fc), result = qos_rd(node + 4), now[24];
+        static const uint16_t node_off[] = { 0x1b0, 0x1b4, 0x1b8, 0x1bc, 0x1c0, 0x1c4, 0x1cc, 0x1d8, 0x1dc, 0x1e4 };
+        unsigned k = 0;
+        now[k++] = node; now[k++] = qos_rd(module + 0x498); now[k++] = qos_rd(module + 0x610); now[k++] = qos_rd(module + 0x614);
+        now[k++] = qos_rd(module + 0x61c);
+        for (unsigned i = 0; i < sizeof node_off / sizeof node_off[0]; i++) now[k++] = node ? qos_rd(node + node_off[i]) : 0;
+        now[k++] = result ? qos_rd(result + 0x128) : 0; now[k++] = result ? qos_rd(result + 0x120) : 0;
+        now[k++] = result ? qos_rd(result + 8) : 0;
+        if (memcmp(now, last, k * 4)) {
+            fprintf(stderr, "PORT_QOS node=%08X busy=%u m610=%u m614=%u firetype=%u | 1b0=%u state=%u size=%u sent=%u num=%u 1c4=%u req=%u done=%u pings=%u 1e4=%u | flags=%X r120=%u r8=%X\n",
+                    now[0], now[1], now[2], now[3], now[4], now[5], now[6], now[7], now[8], now[9], now[10], now[11], now[12], now[13], now[14], now[15], now[16], now[17]);
+            memcpy(last, now, k * 4);
+        }
+    }
+    return NULL;
+}
+/* Host only, debugging: PORT_WATCH_ONLINE=1 follows the game's online sign-in
+ * flow (update at 0x006541F0, state at +0x48C, 0..0x11). The flow is the
+ * member at +0x3EE4 of its owner and keeps a pointer to that owner at +0x484;
+ * the owner holds the request objects at +0x2308/+0x2310/+0x2318/+0x2320
+ * (status at +8: 0 pending, 1 failed, 2 done). Prints state and statuses on change. */
+static int heap_ptr(uint32_t v) { return v >= 0x00400000u && v < 0x60000000u && !(v & 3u); }
+static void *online_watch_thread(void *arg) {
+    (void)arg;
+    enum { MAX_FLOWS = 32 };   /* loose shape test: keep every candidate, the real one changes state */
+    uint32_t flows[MAX_FLOWS], count = 0, last[MAX_FLOWS][6];
+    memset(last, 0xff, sizeof last);
+    while (!count) {
+        sleep(3);
+        static int scans;
+        if (++scans % 10 == 1) fprintf(stderr, "PORT_ONLINE scanning (%d)\n", scans);
+        if (!g_flat) continue;
+        for (uint32_t va = 0x00400000u; va < 0x60000000u - 0x500u && count < MAX_FLOWS; va += 4) {
+            /* The flow is the member at +0x3EE4 of the object it points back to
+             * (callers: 0x00661463.., `this->owner + 0x3EE4`). */
+            if (qos_rd(va + 0x484) != va - 0x3ee4u) continue;
+            uint32_t vt = qos_rd(va), ctx = va - 0x3ee4u;
+            if (qos_rd(va + 0x48c) > 0x11u) continue;
+            {
+                flows[count++] = va;
+                fprintf(stderr, "PORT_ONLINE flow candidate 0x%08X vtable=0x%08X ctx=0x%08X\n", va, vt, ctx);
+            }
+        }
+    }
+    for (;;) {
+        usleep(20000);
+        for (uint32_t i = 0; i < count; i++) {
+            uint32_t f = flows[i], ctx = qos_rd(f + 0x484), now[6] = {
+                qos_rd(f + 0x48c), qos_rd(f + 0x490),
+                qos_rd(qos_rd(ctx + 0x2308) + 8), qos_rd(qos_rd(ctx + 0x2310) + 8),
+                qos_rd(qos_rd(ctx + 0x2318) + 8), qos_rd(qos_rd(ctx + 0x2320) + 8) };
+            if (memcmp(now, last[i], sizeof now)) {
+                fprintf(stderr, "PORT_ONLINE flow 0x%08X state=0x%X 490=%u | req2308=%u req2310=%u req2318=%u req2320=%u\n",
+                        f, now[0], now[1], now[2], now[3], now[4], now[5]);
+                memcpy(last[i], now, sizeof now);
+            }
+        }
+    }
+    return NULL;
+}
 static void input_script_start(void) {
+    if (getenv("PORT_WATCH_ONLINE")) { pthread_t t; pthread_create(&t, NULL, online_watch_thread, NULL); pthread_detach(t); }
     if (getenv("PORT_FIND_HEX")) { pthread_t t; pthread_create(&t, NULL, find_thread, NULL); pthread_detach(t); }
+    if (getenv("PORT_WATCH_QOS")) { pthread_t t; pthread_create(&t, NULL, qos_watch_thread, NULL); pthread_detach(t); }
     const char *fifo = getenv("PORT_INPUT_FIFO");
     if (fifo && *fifo) {
         pthread_t thread;
@@ -2452,11 +2592,12 @@ static int setup_process(const char *game_root, const char *user_root,
      * XInput, the missing kernel32 semantics). */
     STEP("bridge_contexts", sb_initialize_contexts(user_root));
     { extern void port_prof_init(void); port_prof_init(); }   /* PORT_PROF=<start>:<seconds> */
+    port_dlc_configure();   /* tools/port_patches.py own-dlc-car-packs: PORT_DLC_CARS=0 turns it off */
     {   /* tools/port_patches.py skip-online-login: no EA login prompt at start-up
-         * (EA's servers are gone); PORT_ONLINE_LOGIN=1 shows it again. */
+         * (EA's servers are gone); PORT_ONLINE_LOGIN=1 or PORT_ONLINE_SERVER shows it again. */
         extern int port_skip_online_login;
         const char *login = getenv("PORT_ONLINE_LOGIN");
-        port_skip_online_login = !(login && login[0] == '1');
+        port_skip_online_login = !(login && login[0] == '1') && !port_online_server();   /* the login prompt talks to our server */
         extern int port_skip_online_args;
         const char *args = getenv("PORT_SKIP_ONLINE_ARGS");
         if (args) port_skip_online_args = (int)strtol(args, NULL, 16);
@@ -2753,6 +2894,19 @@ static void load_port_env(const char *game_root) {
 int port_set_native_window(void *window, int width, int height) {
     d3d9t_set_native_window(window, width, height);
     return 0;
+}
+#endif
+#if defined(__APPLE__)
+/* macOS front end: the screen's size and the resolutions offered to the game,
+ * and where to report the resolution the game picked. */
+void port_set_display_modes(int desktop_width, int desktop_height,
+                            const uint32_t *sizes, int count) {
+    if (desktop_width <= 0 || desktop_height <= 0 || count < 0) return;
+    d3d9t_set_display_modes((uint32_t)desktop_width, (uint32_t)desktop_height, sizes, (uint32_t)count);
+}
+void port_set_backbuffer_listener(void (*listener)(void *context, int width, int height),
+                                  void *context) {
+    d3d9t_set_backbuffer_listener(listener, context);
 }
 #endif
 

@@ -2,6 +2,7 @@
  * See guest_advapi_extra.h for the modelled scope and the named limits. */
 #include "guest_advapi_extra.h"
 #include "guest_handles.h"
+#include "host_digest.h"
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1384,6 +1385,130 @@ int gax_crypt_release_context(GuestAdvapiExtra *gax, const uint32_t *args,
     return GM_OK;
 }
 
+/* --- hash objects (MD5, SHA-1) ----------------------------------------- */
+#define GAX_HASH_MAGIC 0x48584147u /* "GAXH" */
+#define GAX_CALG_MD5 0x8003u
+#define GAX_CALG_SHA1 0x8004u
+#define GAX_HP_ALGID 1u
+#define GAX_HP_HASHVAL 2u
+#define GAX_HP_HASHSIZE 4u
+#define GAX_NTE_BAD_ALGID 0x80090008u
+#define GAX_NTE_BAD_HASH_STATE 0x8009000Bu
+#define GAX_NTE_BAD_TYPE 0x8009000Au
+#define GAX_ERROR_MORE_DATA 234u
+
+typedef struct {
+    uint32_t magic, algid;
+    HostDigest digest;
+    int finished;
+    uint8_t value[20];
+} GaxHash;
+
+static GaxHash *hash_lookup(uint32_t handle) {
+    GaxHash *hash = (GaxHash *)gh_lookup(handle, GH_KIND_OTHER, NULL);
+    if (!hash || hash->magic != GAX_HASH_MAGIC) return NULL;
+    return hash;
+}
+static int fail(GuestAdvapiExtra *gax, uint32_t error, uint32_t *result) {
+    *result = 0;
+    return last_error(gax, error);
+}
+/* (hProv, Algid, hKey, dwFlags, phHash) */
+int gax_crypt_create_hash(GuestAdvapiExtra *gax, const uint32_t *args,
+                          uint32_t *result) {
+    if (!gax || !args || !result) return GU_STOP_GAX_BAD_ARGS;
+    if (!provider_lookup(args[0]))
+        return stop(gax, GU_STOP_GAX_PROVIDER,
+                    "CryptCreateHash: handle is not a provider issued here");
+    if (args[2] || args[3])
+        return stop(gax, GU_STOP_GAX_PROVIDER,
+                    "CryptCreateHash: keyed hashes (MAC/HMAC) and flags are not modelled");
+    if (!args[4]) return stop(gax, GU_STOP_GAX_BAD_ARGS,
+                              "CryptCreateHash: phHash must not be NULL");
+    if (args[1] != GAX_CALG_MD5 && args[1] != GAX_CALG_SHA1)
+        return fail(gax, GAX_NTE_BAD_ALGID, result);
+    GaxHash *hash = (GaxHash *)calloc(1, sizeof(*hash));
+    if (!hash) return GM_ALLOCATION;
+    hash->magic = GAX_HASH_MAGIC;
+    hash->algid = args[1];
+    hd_init(&hash->digest, args[1] == GAX_CALG_MD5 ? HD_MD5 : HD_SHA1);
+    uint32_t handle = gh_insert(GH_KIND_OTHER, hash, free);
+    if (!handle) { free(hash); return GM_ALLOCATION; }
+    int rc = write_u32(gax, args[4], handle);
+    if (rc) return rc;
+    *result = 1;
+    return GM_OK;
+}
+/* (hHash, pbData, dwDataLen, dwFlags) */
+int gax_crypt_hash_data(GuestAdvapiExtra *gax, const uint32_t *args,
+                        uint32_t *result) {
+    if (!gax || !args || !result) return GU_STOP_GAX_BAD_ARGS;
+    GaxHash *hash = hash_lookup(args[0]);
+    if (!hash) return stop(gax, GU_STOP_GAX_PROVIDER,
+                           "CryptHashData: handle is not a hash issued here");
+    if (args[3]) return stop(gax, GU_STOP_GAX_PROVIDER,
+                             "CryptHashData: flags are not modelled");
+    if (hash->finished) return fail(gax, GAX_NTE_BAD_HASH_STATE, result);
+    uint8_t chunk[256];
+    for (uint32_t done = 0; done < args[2];) {
+        uint32_t step = args[2] - done;
+        if (step > sizeof(chunk)) step = sizeof(chunk);
+        int rc = gm_read(gax->memory, args[1] + done, chunk, step);
+        if (rc) return rc;
+        hd_update(&hash->digest, chunk, step);
+        done += step;
+    }
+    *result = 1;
+    return GM_OK;
+}
+/* (hHash, dwParam, pbData, pdwDataLen, dwFlags). Reading HP_HASHVAL finishes
+ * the hash; later CryptHashData calls fail with NTE_BAD_HASH_STATE. */
+int gax_crypt_get_hash_param(GuestAdvapiExtra *gax, const uint32_t *args,
+                             uint32_t *result) {
+    if (!gax || !args || !result) return GU_STOP_GAX_BAD_ARGS;
+    GaxHash *hash = hash_lookup(args[0]);
+    if (!hash) return stop(gax, GU_STOP_GAX_PROVIDER,
+                           "CryptGetHashParam: handle is not a hash issued here");
+    if (!args[3]) return stop(gax, GU_STOP_GAX_BAD_ARGS,
+                              "CryptGetHashParam: pdwDataLen must not be NULL");
+    uint32_t size = hd_size(hash->digest.kind);
+    uint8_t out[20];
+    uint32_t out_size;
+    switch (args[1]) {
+    case GAX_HP_ALGID: put32(out, hash->algid); out_size = 4; break;
+    case GAX_HP_HASHSIZE: put32(out, size); out_size = 4; break;
+    case GAX_HP_HASHVAL:
+        if (!hash->finished && args[2]) { hd_final(&hash->digest, hash->value); hash->finished = 1; }
+        memcpy(out, hash->value, size);
+        out_size = size;
+        break;
+    default: return fail(gax, GAX_NTE_BAD_TYPE, result);
+    }
+    uint8_t cap_bytes[4];
+    int rc = gm_read(gax->memory, args[3], cap_bytes, 4);
+    if (rc) return rc;
+    uint32_t capacity = get32(cap_bytes);
+    rc = write_u32(gax, args[3], out_size);
+    if (rc) return rc;
+    if (!args[2]) { *result = 1; return GM_OK; }     /* size query */
+    if (capacity < out_size) return fail(gax, GAX_ERROR_MORE_DATA, result);
+    rc = gm_write(gax->memory, args[2], out, out_size);
+    if (rc) return rc;
+    *result = 1;
+    return GM_OK;
+}
+/* (hHash) */
+int gax_crypt_destroy_hash(GuestAdvapiExtra *gax, const uint32_t *args,
+                           uint32_t *result) {
+    if (!gax || !args || !result) return GU_STOP_GAX_BAD_ARGS;
+    if (!hash_lookup(args[0]))
+        return stop(gax, GU_STOP_GAX_PROVIDER,
+                    "CryptDestroyHash: handle is not a hash issued here");
+    if (!gh_close(args[0])) return GU_STOP_GAX_PROVIDER;
+    *result = 1;
+    return GM_OK;
+}
+
 /* --- registration list -------------------------------------------------- */
 #define GAX_ARGS(n) ((n) * 4u)
 const GuestAdvapiExtraExport advapi32_extra_exports[] = {
@@ -1401,7 +1526,12 @@ const GuestAdvapiExtraExport advapi32_extra_exports[] = {
       gax_crypt_acquire_context_a },
     { "advapi32.dll", "CryptGenRandom", GAX_ARGS(3), gax_crypt_gen_random },
     { "advapi32.dll", "CryptReleaseContext", GAX_ARGS(2),
-      gax_crypt_release_context }
+      gax_crypt_release_context },
+    { "advapi32.dll", "CryptCreateHash", GAX_ARGS(5), gax_crypt_create_hash },
+    { "advapi32.dll", "CryptHashData", GAX_ARGS(4), gax_crypt_hash_data },
+    { "advapi32.dll", "CryptGetHashParam", GAX_ARGS(5),
+      gax_crypt_get_hash_param },
+    { "advapi32.dll", "CryptDestroyHash", GAX_ARGS(1), gax_crypt_destroy_hash }
 };
 const uint32_t advapi32_extra_export_count =
     (uint32_t)(sizeof(advapi32_extra_exports) /

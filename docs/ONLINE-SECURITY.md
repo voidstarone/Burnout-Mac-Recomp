@@ -139,7 +139,9 @@ Security therefore comes from what the **server** decides and checks.
 | Machine ID from a random UUID node, not the MAC address | done |
 | Lobby framing and `KEY=value` parser: size limits, strict grammar, fuzzed (10) | done (`server/src/lobby`, `server/fuzz`) |
 | Redirector (`@tic`, `@dir`), lobby handshake (`addr`, `skey`, `news`), connection and packet limits (10, 11) | done |
-| Account creation (`acct`): password decoded and stored only as an Argon2id hash, names validated, attempts per connection capped (6, 8) | done, in memory only (lost on restart) |
-| Login rate limiting per account and source address (6) | to do, with `auth` |
-| Persistent account storage | to do |
+| Account creation (`acct`): password decoded and stored only as an Argon2id hash, names validated, attempts per connection capped (6, 8) | done |
+| Login rate limiting per account and source address (6) | done (`server/src/throttle.rs`) |
+| Persistent account storage | done (file, Argon2id hashes and user IDs, mode 0600) |
+| Per-user settings (`usld`/`ussv`): form and size checked (10) | done, in memory only (lost on restart) |
+| Lobby keep-alive (`~png`), idle timeout, packets per minute (11) | done |
 | Relay, sessions, checks (5, 7, 13–20) | to do, built in with each server component |

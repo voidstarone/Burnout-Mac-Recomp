@@ -37,6 +37,7 @@
 
 #define GWM_MMSYSERR_NOERROR 0u
 #define GWM_MMSYSERR_ERROR 1u
+#define GWM_MMSYSERR_BADDEVICEID 2u
 #define GWM_MMSYSERR_INVALHANDLE 5u
 #define GWM_MMSYSERR_NODRIVER 6u
 #define GWM_MMSYSERR_NOMEM 7u
@@ -211,6 +212,9 @@ int gwm_wave_in_close(GuestWinmm *, const uint32_t *args, uint32_t *result);
 int gwm_wave_in_prepare_header(GuestWinmm *, const uint32_t *args,
                                uint32_t *result);
 int gwm_wave_in_message(GuestWinmm *, const uint32_t *args, uint32_t *result);
+int gwm_wave_in_get_num_devs(GuestWinmm *, const uint32_t *args, uint32_t *result);
+int gwm_wave_in_get_dev_caps_a(GuestWinmm *, const uint32_t *args, uint32_t *result);
+int gwm_wave_in_no_device(GuestWinmm *, const uint32_t *args, uint32_t *result);
 
 typedef struct {
     const char *dll;

@@ -17,6 +17,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <condition_variable>
 #include <map>
@@ -236,7 +237,8 @@ int S_CreateDevice(const uint32_t *a, uint32_t *r);
 int S_GetCreationParameters(const uint32_t *a, uint32_t *r);
 int S_CreateAdditionalSwapChain(const uint32_t *a, uint32_t *r);
 int S_Reset(const uint32_t *a, uint32_t *r);
-HWND present_window();                           // waits for the Android surface (machine released by the caller)
+HWND present_window();                           // waits for the host's window (machine released by the caller)
+void notify_backbuffer(const D3DPRESENT_PARAMETERS &pp);   // tells the host the size the game renders at
 /* The machine (runtime/static_threads.c): one guest thread runs at a time. A
  * call that blocks in the driver gives it up for the duration, exactly like a
  * blocking Win32 call. The game creates its device with
@@ -398,6 +400,7 @@ int S_CreateDevice(const uint32_t *a, uint32_t *r) {
     HRESULT hr = self->CreateDevice(a[1], (D3DDEVTYPE)a[2], hwnd_of(a[3]), a[4], &pp, &device);
     LOGF("D3D9T CreateDevice adapter=%u type=%u focus=0x%08X behavior=0x%08X", (unsigned)a[1], (unsigned)a[2], (unsigned)a[3], (unsigned)a[4]);
     log_present_parameters("CreateDevice", &pp, hr);
+    if (SUCCEEDED(hr)) notify_backbuffer(pp);
     present_to_guest(a[5], &pp, false);
     W32(a[6], SUCCEEDED(hr) ? wrap_typed(device, IF_IDirect3DDevice9) : 0);
     *r = (uint32_t)hr;
@@ -441,6 +444,7 @@ int S_Reset(const uint32_t *a, uint32_t *r) {
     D3DPRESENT_PARAMETERS pp; present_from_guest(a[1], &pp);
     HRESULT hr = self->Reset(&pp);
     log_present_parameters("Reset", &pp, hr);
+    if (SUCCEEDED(hr)) notify_backbuffer(pp);
     present_to_guest(a[1], &pp, false);
     *r = (uint32_t)hr;
     return 0;
@@ -1110,8 +1114,21 @@ int S_IndexBufferUnlock(const uint32_t *a, uint32_t *r) { return buffer_unlock<I
 // --------------------------------------------------------------------- DXVK
 typedef IDirect3D9 *(WINAPI *Direct3DCreate9Fn)(UINT);
 typedef void (*SetDisplayMetricsFn)(uint32_t, uint32_t, uint32_t, uint32_t);
+typedef void (*SetDisplayModesFn)(const uint32_t *, uint32_t);
+// The patched DXVK's window system driver: its own macOS one (CAMetalLayer,
+// patches/dxvk-macos-moltenvk.patch), the Android one everywhere else.
+#ifdef __APPLE__
+constexpr const char *kWsiDriver = "macOS";
+constexpr const char *kWsiSetDisplayMetrics = "dxvk_macos_wsi_set_display_metrics";
+constexpr const char *kWsiSetDisplayModes = "dxvk_macos_wsi_set_display_modes";
+#else
+constexpr const char *kWsiDriver = "Android";
+constexpr const char *kWsiSetDisplayMetrics = "dxvk_android_wsi_set_display_metrics";
+constexpr const char *kWsiSetDisplayModes = "dxvk_android_wsi_set_display_modes";
+#endif
 Direct3DCreate9Fn g_create9;
 SetDisplayMetricsFn g_set_metrics;
+SetDisplayModesFn g_set_modes;
 std::once_flag g_load_once;
 const char *g_loaded_dxvk_name = nullptr;
 thread_local char g_stop_text[160];
@@ -1176,6 +1193,40 @@ static uint32_t probe_vulkan_device_api_version() {
     return best;
 }
 
+// The display the game enumerates. Without a host list (Android, headless) it
+// is the surface: one mode, the window size. The macOS host lists the screen's
+// desktop size and the resolutions the player can choose from; the window then
+// keeps its own size and the presenter scales the back buffer into it.
+struct DisplayInfo {
+    std::mutex mutex;
+    uint32_t desktop_w = 0, desktop_h = 0;
+    std::vector<uint32_t> mode_sizes;            // width, height pairs
+    void (*backbuffer_listener)(void *, int, int) = nullptr;
+    void *backbuffer_context = nullptr;
+} g_display;
+
+void push_display() {
+    std::lock_guard<std::mutex> lock(g_display.mutex);
+    uint32_t w = g_display.desktop_w ? g_display.desktop_w : (uint32_t)std::max(g_window_width, 0);
+    uint32_t h = g_display.desktop_h ? g_display.desktop_h : (uint32_t)std::max(g_window_height, 0);
+    if (g_set_metrics && w && h) g_set_metrics(w, h, (uint32_t)port_sim_hz, 1);
+    if (g_set_modes && !g_display.mode_sizes.empty())
+        g_set_modes(g_display.mode_sizes.data(), (uint32_t)(g_display.mode_sizes.size() / 2));
+}
+
+// The size the game renders at, for the host (letterboxing, window aspect).
+void notify_backbuffer(const D3DPRESENT_PARAMETERS &pp) {
+    void (*listener)(void *, int, int);
+    void *context;
+    {
+        std::lock_guard<std::mutex> lock(g_display.mutex);
+        listener = g_display.backbuffer_listener;
+        context = g_display.backbuffer_context;
+    }
+    if (listener && pp.BackBufferWidth && pp.BackBufferHeight)
+        listener(context, (int)pp.BackBufferWidth, (int)pp.BackBufferHeight);
+}
+
 static bool load_dxvk_lib(const char *name) {
     // Use RTLD_LOCAL so DXVK 3.1.1 and DXVK 1.9.2b symbols never collide if we fall back.
     void *library = dlopen(name, RTLD_NOW | RTLD_LOCAL);
@@ -1185,18 +1236,19 @@ static bool load_dxvk_lib(const char *name) {
     g_create9 = fn;
     g_loaded_dxvk_name = name;
     LOGF("D3D9T loaded %s", name);
-    // The display the game enumerates is the surface it will render to; DXVK's
-    // Android WSI learns the size from the first window otherwise, which is
-    // after the game has already asked for the mode list.
-    g_set_metrics = (SetDisplayMetricsFn)dlsym(library, "dxvk_android_wsi_set_display_metrics");
-    if (g_set_metrics && g_window_width > 0 && g_window_height > 0)
-        g_set_metrics((uint32_t)g_window_width, (uint32_t)g_window_height, (uint32_t)port_sim_hz, 1);
-    else if (!g_set_metrics) LOGF("D3D9T %s exports no dxvk_android_wsi_set_display_metrics", name);
+    // The display the game enumerates; DXVK's WSI learns the size from the
+    // first window otherwise, which is after the game has already asked for
+    // the mode list.
+    g_set_metrics = (SetDisplayMetricsFn)dlsym(library, kWsiSetDisplayMetrics);
+    g_set_modes = (SetDisplayModesFn)dlsym(library, kWsiSetDisplayModes);
+    if (!g_set_metrics) LOGF("D3D9T %s exports no %s", name, kWsiSetDisplayMetrics);
+    if (!g_set_modes && !g_display.mode_sizes.empty()) LOGF("D3D9T %s exports no %s", name, kWsiSetDisplayModes);
+    push_display();
     return true;
 }
 
 void load_dxvk() {
-    if (!getenv("DXVK_WSI_DRIVER")) setenv("DXVK_WSI_DRIVER", "Android", 1);
+    if (!getenv("DXVK_WSI_DRIVER")) setenv("DXVK_WSI_DRIVER", kWsiDriver, 1);
     if (!getenv("DXVK_STATE_CACHE_PATH")) {
         const char *user_root = getenv("PORT_USER_ROOT");
         if (user_root && user_root[0]) {
@@ -1253,7 +1305,7 @@ extern "C" void d3d9t_set_native_window(void *native_window, int width, int heig
         g_window_width = width; g_window_height = height;
     }
     g_window_cv.notify_all();
-    if (g_set_metrics && width > 0 && height > 0) g_set_metrics((uint32_t)width, (uint32_t)height, (uint32_t)port_sim_hz, 1);
+    push_display();
 #ifdef __ANDROID__
     // The frame rate the game produces, for the compositor (API 30; the shell
     // announced 60 before the image knew the simulation rate).
@@ -1264,6 +1316,24 @@ extern "C" void d3d9t_set_native_window(void *native_window, int width, int heig
     }
 #endif
     LOGF("D3D9T native window %p %dx%d", native_window, width, height);
+}
+
+extern "C" void d3d9t_set_display_modes(uint32_t desktop_width, uint32_t desktop_height,
+                                        const uint32_t *sizes, uint32_t count) {
+    {
+        std::lock_guard<std::mutex> lock(g_display.mutex);
+        g_display.desktop_w = desktop_width; g_display.desktop_h = desktop_height;
+        g_display.mode_sizes.assign(sizes, sizes + (sizes ? 2u * count : 0u));
+    }
+    push_display();
+    LOGF("D3D9T display %ux%u, %u modes from the host", (unsigned)desktop_width, (unsigned)desktop_height, (unsigned)count);
+}
+
+extern "C" void d3d9t_set_backbuffer_listener(void (*listener)(void *context, int width, int height),
+                                              void *context) {
+    std::lock_guard<std::mutex> lock(g_display.mutex);
+    g_display.backbuffer_listener = listener;
+    g_display.backbuffer_context = context;
 }
 
 extern "C" uint32_t d3d9t_direct3d_create9(uint32_t sdk_version) {

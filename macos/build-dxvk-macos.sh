@@ -2,8 +2,11 @@
 # DXVK v3.1.1 d3d9 for macOS arm64 (MoltenVK): third_party/dxvk-macos/lib/libdxvk_d3d9.dylib
 #   ./macos/build-dxvk-macos.sh
 # Needs: meson, ninja, glslangValidator, MoltenVK (brew install meson ninja glslang molten-vk).
-# third_party/dxvk is cloned and patched on first use (Android WSI patch, then the
-# macOS/MoltenVK patch on top of it, plus one for its dxbc-spirv submodule).
+# third_party/dxvk is cloned and patched on first use: the shared build patch
+# (dxvk-android-wsi-and-build.patch: native build without SDL, exports, logging),
+# then the macOS patch (its own WSI driver in src/wsi/macos, MoltenVK fixes),
+# plus one for the dxbc-spirv submodule. The macOS library contains no Android
+# code: the Android WSI sources compile to nothing without DXVK_WSI_ANDROID.
 # After changing anything that affects generated shaders, delete
 # <user dir>/dxvk_cache: DXVK reuses cached shaders from earlier builds.
 set -e

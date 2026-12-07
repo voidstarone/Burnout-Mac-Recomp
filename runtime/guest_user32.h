@@ -45,8 +45,8 @@ typedef int (*GuMessageWait)(void *context, uint32_t milliseconds);
 
 typedef struct {
     uint32_t type;   /* GU_INPUT_* */
-    uint32_t x, y;   /* client coordinates for touch events */
-    uint32_t code;   /* virtual-key code for key events */
+    uint32_t x, y;   /* client coordinates for touch events; x = virtual key for GU_INPUT_TEXT */
+    uint32_t code;   /* virtual-key code for key events; character for GU_INPUT_TEXT */
     uint32_t width, height; /* new surface size for GU_INPUT_RESIZE */
 } GuHostInput;
 
@@ -59,7 +59,13 @@ enum {
     GU_INPUT_RESIZE = 5,
     GU_INPUT_CLOSE = 6,
     GU_INPUT_FOCUS_GAINED = 7,
-    GU_INPUT_FOCUS_LOST = 8
+    GU_INPUT_FOCUS_LOST = 8,
+    /* The character (Windows-1252, 0x20..0xFF) the next GU_INPUT_KEY_DOWN of
+     * virtual key x types, with the host's keyboard layout and modifiers
+     * applied. Sent just before that key-down; TranslateMessage turns the
+     * key-down into WM_CHAR with this character. Without it TranslateMessage
+     * falls back to an unshifted US table. */
+    GU_INPUT_TEXT = 9
 };
 
 typedef struct GuestUser32 GuestUser32;

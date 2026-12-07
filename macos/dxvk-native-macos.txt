@@ -1,6 +1,6 @@
-# Meson native file: DXVK d3d9 for macOS arm64. The patch's Android WSI runs on
-# a CAMetalLayer stand-in (include/native/macos) and VK_EXT_metal_surface
-# (MoltenVK through the Vulkan loader).
+# Meson native file: DXVK d3d9 for macOS arm64. dxvk_macos_wsi selects the
+# patch's macOS WSI driver (src/wsi/macos): CAMetalLayer surfaces through
+# VK_EXT_metal_surface (MoltenVK).
 [binaries]
 glslang = 'glslangValidator'
 

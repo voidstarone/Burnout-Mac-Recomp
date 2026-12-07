@@ -627,6 +627,15 @@ static int ob_set_focus(const uint32_t *a, uint32_t *r) { (void)a; *r = g_user32
 static int ob_set_capture(const uint32_t *a, uint32_t *r) { *r = ob_capture; ob_capture = GA(0); return GM_OK; }
 static int ob_release_capture(const uint32_t *a, uint32_t *r) { (void)a; ob_capture = 0; *r = 1; return GM_OK; }
 static int ob_is_window(const uint32_t *a, uint32_t *r) { *r = (g_user32 && GA(0) && GA(0) == gu_hwnd(g_user32)) ? 1u : 0u; return GM_OK; }
+/* DestroyWindow: only the main window exists, and destroying it is not
+ * modelled (stop). Any other handle - such as the NULL left by a child window
+ * CreateWindowEx refused - is not a window: FALSE, ERROR_INVALID_WINDOW_HANDLE. */
+static int ob_destroy_window(const uint32_t *a, uint32_t *r) {
+    if (g_user32 && GA(0) && GA(0) == gu_hwnd(g_user32)) return GM_UNSUPPORTED;
+    set_last_error(1400);
+    *r = 0;
+    return GM_OK;
+}
 static int ob_zero_1(const uint32_t *a, uint32_t *r) { (void)a; *r = 0; return GM_OK; }
 static int ob_true(const uint32_t *a, uint32_t *r) { (void)a; *r = 1; return GM_OK; }
 /* SetWindowPos/MoveWindow: the window is the device surface; its position and
@@ -750,16 +759,124 @@ static int ob_sizeof_resource(const uint32_t *a, uint32_t *r) {
 }
 static int ob_free_resource(const uint32_t *a, uint32_t *r) { (void)a; *r = 0; return GM_OK; }
 
-/* Secur32 (SSPI). There is no security support provider on this platform:
- * AcquireCredentialsHandle reports the status Windows gives for a package that
- * is not installed, SEC_E_SECPKG_NOT_FOUND. The game's TLS layer then has no
- * credentials and its online features stay unavailable (the servers of this
- * 2009 title are gone anyway). No handle is fabricated. */
-static int ob_acquire_credentials_handle_a(const uint32_t *a, uint32_t *r) {
-    const char *package = gstr(GA(1));
-    static int noted;
-    if (!noted++) fprintf(stderr, "PORT_NOTE Secur32!AcquireCredentialsHandleA(package='%s'): no SSP on this platform -> SEC_E_SECPKG_NOT_FOUND\n", package ? package : "");
-    *r = 0x80090305u;
+/* rpcrt4!UuidCreateSequential(UUID *): a time-based (version 1) UUID. Windows
+ * puts the network card's MAC address in the node field; that identifies the
+ * hardware to every server the UUID is sent to (the game's online login sends
+ * it), so the node here is random with the multicast bit set, the form
+ * RFC 4122 section 4.5 gives for a node without an IEEE address. Timestamps
+ * are 100 ns ticks since 1582-10-15 and never repeat within a run. Returns
+ * RPC_S_OK. */
+#include <pthread.h>
+#include <time.h>
+/* The machine's stand-in hardware address, random for each run with the
+ * multicast bit set (never a real card's address). UuidCreateSequential and
+ * Netbios both report it, so the game sees one consistent "network card". */
+static pthread_once_t machine_node_once = PTHREAD_ONCE_INIT;
+static uint8_t machine_node_value[6];
+static void machine_node_init(void) {
+    arc4random_buf(machine_node_value, sizeof machine_node_value);
+    machine_node_value[0] |= 0x01;                   /* multicast bit: not a real MAC */
+}
+static void machine_node(uint8_t out[6]) {
+    pthread_once(&machine_node_once, machine_node_init);
+    memcpy(out, machine_node_value, 6);
+}
+static int ob_uuid_create_sequential(const uint32_t *a, uint32_t *r) {
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    static uint8_t node[6];
+    static uint16_t clock_seq;
+    static uint64_t last;
+    if (!GA(0)) { *r = 1783u; return GM_OK; }       /* RPC_X_NULL_REF_POINTER */
+    struct timespec now;
+    clock_gettime(CLOCK_REALTIME, &now);
+    uint64_t ticks = (uint64_t)now.tv_sec * 10000000u + (uint64_t)now.tv_nsec / 100u + 0x01B21DD213814000ull;
+    pthread_mutex_lock(&lock);
+    if (!last) {
+        machine_node(node);
+        arc4random_buf(&clock_seq, sizeof clock_seq);
+    }
+    if (ticks <= last) ticks = last + 1;
+    last = ticks;
+    uint8_t uuid[16];
+    uint32_t time_low = (uint32_t)ticks;
+    uint16_t time_mid = (uint16_t)(ticks >> 32), time_hi = (uint16_t)(((ticks >> 48) & 0x0FFFu) | 0x1000u);
+    memcpy(uuid, &time_low, 4); memcpy(uuid + 4, &time_mid, 2); memcpy(uuid + 6, &time_hi, 2);   /* GUID: little-endian fields */
+    uuid[8] = (uint8_t)(((clock_seq >> 8) & 0x3Fu) | 0x80u);                                    /* RFC 4122 variant */
+    uuid[9] = (uint8_t)clock_seq;
+    memcpy(uuid + 10, node, 6);
+    pthread_mutex_unlock(&lock);
+    memcpy(port_flat_base() + GA(0), uuid, 16);
+    *r = 0;
+    return GM_OK;
+}
+
+/* netapi32!Netbios(NCB *): the game (0x0085F840) resets LANA 0..9 until one
+ * succeeds, then reads that adapter's status for its hardware address, which
+ * goes into the online login as a machine ID. One adapter, LANA 0, is
+ * reported; its address is machine_node(), never the real MAC. Supported:
+ * NCBRESET (0x32) and NCBASTAT (0x33), synchronous only. Everything else
+ * returns NRC_ILLCMD. The return value is the NCB return code, also stored in
+ * ncb_retcode and ncb_cmd_cplt.
+ *
+ * NCB (64 bytes): +0 command, +1 retcode, +4 buffer, +8 length (u16),
+ * +48 lana_num, +49 cmd_cplt. ADAPTER_STATUS (60 bytes): +0 adapter_address[6],
+ * +6 rev_major, +8 adapter_type (0xFE: Ethernet), +9 rev_minor; the rest is
+ * statistics, reported as zero. */
+enum { ADAPTER_STATUS_SIZE = 60,
+       NRC_GOODRET = 0x00, NRC_BUFLEN = 0x01, NRC_ILLCMD = 0x03, NRC_BRIDGE = 0x23 };
+static uint8_t netbios_execute(uint8_t *ncb) {
+    uint8_t command = ncb[0], lana = ncb[48];
+    if (command & 0x80) return NRC_ILLCMD;            /* ASYNCH: not supported */
+    if (lana != 0) return NRC_BRIDGE;                 /* no such adapter */
+    if (command == 0x32) return NRC_GOODRET;          /* NCBRESET */
+    if (command != 0x33) return NRC_ILLCMD;           /* only NCBASTAT besides */
+    uint32_t buffer; uint16_t length;
+    memcpy(&buffer, ncb + 4, 4); memcpy(&length, ncb + 8, 2);
+    if (!buffer || length < 6) return NRC_BUFLEN;
+    uint8_t status[ADAPTER_STATUS_SIZE];
+    memset(status, 0, sizeof status);
+    machine_node(status);
+    status[6] = 3;                                    /* rev_major */
+    status[8] = 0xFE;                                 /* adapter_type: Ethernet */
+    uint16_t written = length < sizeof status ? length : (uint16_t)sizeof status;
+    memcpy(port_flat_base() + buffer, status, written);
+    memcpy(ncb + 8, &written, 2);
+    return length < sizeof status ? NRC_BUFLEN : NRC_GOODRET;
+}
+static int ob_netbios(const uint32_t *a, uint32_t *r) {
+    if (!GA(0)) { *r = NRC_ILLCMD; return GM_OK; }
+    uint8_t *ncb = port_flat_base() + GA(0);
+    uint8_t code = netbios_execute(ncb);
+    ncb[1] = code;                                    /* ncb_retcode */
+    ncb[49] = code;                                   /* ncb_cmd_cplt */
+    *r = code;
+    return GM_OK;
+}
+
+/* rpcrt4!UuidToStringA(const UUID *, RPC_CSTR *): the 36-character lower-case
+ * form, in a string the caller releases with RpcStringFreeA. */
+uint32_t d3d9t_guest_alloc(uint32_t size);
+void d3d9t_guest_free(uint32_t address);
+static int ob_uuid_to_string_a(const uint32_t *a, uint32_t *r) {
+    if (!GA(0) || !GA(1)) { *r = 1783u; return GM_OK; }      /* RPC_X_NULL_REF_POINTER */
+    const uint8_t *u = port_flat_base() + GA(0);
+    uint32_t d1; uint16_t d2, d3;
+    memcpy(&d1, u, 4); memcpy(&d2, u + 4, 2); memcpy(&d3, u + 6, 2);
+    uint32_t text = d3d9t_guest_alloc(37);
+    if (!text) { *r = 14u; return GM_OK; }                   /* RPC_S_OUT_OF_MEMORY */
+    snprintf((char *)port_flat_base() + text, 37, "%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+             d1, d2, d3, u[8], u[9], u[10], u[11], u[12], u[13], u[14], u[15]);
+    memcpy(port_flat_base() + GA(1), &text, 4);
+    *r = 0;
+    return GM_OK;
+}
+/* rpcrt4!RpcStringFreeA(RPC_CSTR *): releases the string and clears the pointer. */
+static int ob_rpc_string_free_a(const uint32_t *a, uint32_t *r) {
+    if (!GA(0)) { *r = 1783u; return GM_OK; }
+    uint32_t text; memcpy(&text, port_flat_base() + GA(0), 4);
+    if (text) d3d9t_guest_free(text);
+    text = 0; memcpy(port_flat_base() + GA(0), &text, 4);
+    *r = 0;
     return GM_OK;
 }
 
@@ -892,7 +1009,10 @@ static int ob_d3dx_get_shader_constant_table(const uint32_t *a, uint32_t *r) {
 
 const OrigBridge orig_bridges[] = {
     { "d3d9.dll", "D3DPERF_GetStatus", 0, ob_d3dperf_get_status },
-    { "secur32.dll", "AcquireCredentialsHandleA", 36, ob_acquire_credentials_handle_a },
+    { "rpcrt4.dll", "UuidCreateSequential", 4, ob_uuid_create_sequential },
+    { "netapi32.dll", "Netbios", 4, ob_netbios },
+    { "rpcrt4.dll", "UuidToStringA", 8, ob_uuid_to_string_a },
+    { "rpcrt4.dll", "RpcStringFreeA", 4, ob_rpc_string_free_a },
     { "kernel32.dll", "EnumSystemLocalesA", 8, ob_enum_system_locales_a },
     { "kernel32.dll", "CompareStringW", 24, ob_compare_string_w },
     { "kernel32.dll", "FindResourceA", 12, ob_find_resource_a },
@@ -920,6 +1040,7 @@ const OrigBridge orig_bridges[] = {
     { "user32.dll", "SetCapture", 4, ob_set_capture },
     { "user32.dll", "ReleaseCapture", 0, ob_release_capture },
     { "user32.dll", "IsWindow", 4, ob_is_window },
+    { "user32.dll", "DestroyWindow", 4, ob_destroy_window },
     { "user32.dll", "GetParent", 4, ob_zero_1 },
     { "user32.dll", "SetWindowPos", 28, ob_window_placement },
     { "user32.dll", "MoveWindow", 24, ob_window_placement },

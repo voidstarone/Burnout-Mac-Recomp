@@ -1281,6 +1281,13 @@ uint32_t sb_build(void) {
         b->argbytes = orig_winsock_bridges[i].argbytes; b->kind = SB_PLAIN; b->cdecl_call = 0;
         b->fn = orig_winsock_bridges[i].fn; b->entry = NULL;
     }
+    /* secur32/crypt32 for the online transport (runtime/orig_sspi.c). */
+    for (uint32_t i = 0; i < orig_sspi_bridge_count && g_table_count < SB_MAX; i++) {
+        StaticBridge *b = &g_table[g_table_count++];
+        b->dll = orig_sspi_bridges[i].dll; b->name = orig_sspi_bridges[i].name;
+        b->argbytes = orig_sspi_bridges[i].argbytes; b->kind = SB_PLAIN; b->cdecl_call = 0;
+        b->fn = orig_sspi_bridges[i].fn; b->entry = NULL;
+    }
     /* gso/gta/gtc/gvm have per-function signatures, so their adapters are the
      * explicit rows above; verify_family() below proves that every entry of
      * those tables is present with the same argument-byte count. */

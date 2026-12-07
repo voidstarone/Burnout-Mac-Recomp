@@ -2,16 +2,15 @@
  * macOS host for the Burnout Paradise: The Ultimate Box port (lazy JIT image).
  *
  * Runs port_entry_ex(game_root, user_root, nls) on its own pthread with the
- * 16 MiB host stack required by the runtime, drives an NSWindow + CAMetalLayer
- * (handed to the image through port_set_native_window as the macOS WSI
- * stand-in), translates keyboard events into Win32 VK codes for
- * port_post_host_input, and owns the NSApplication run loop.
+ * 16 MiB host stack required by the runtime, shows the game window
+ * (mac_game_window.m: Metal surface handed to the image through
+ * port_set_native_window, windowed or native full screen), lists the screen's
+ * resolutions for the game's options, translates keyboard events into Win32 VK
+ * codes for port_post_host_input, and owns the menu bar and run loop.
  *
  * No game code, no assets and no license data live in this file.
  */
 #import <Cocoa/Cocoa.h>
-#import <QuartzCore/QuartzCore.h>
-#import <Metal/Metal.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -22,6 +21,7 @@
 #include <unistd.h>
 
 #include "port_host_api.h"
+#import "mac_game_window.h"
 
 /* --- image entry points (linked into the same binary) ------------------- */
 extern int port_entry_ex(const char *game_root, const char *user_root,
@@ -29,16 +29,13 @@ extern int port_entry_ex(const char *game_root, const char *user_root,
 extern int port_set_native_window(void *window, int width, int height);
 extern int port_post_host_input(uint32_t type, uint32_t x, uint32_t y,
                                 uint32_t code);
+extern void port_set_display_modes(int desktop_width, int desktop_height,
+                                   const uint32_t *sizes, int count);
+extern void port_set_backbuffer_listener(void (*listener)(void *context, int width, int height),
+                                         void *context);
 
-/* --- macOS WSI stand-in (mirrors DXVK include/native/macos/native_window.h) */
-typedef struct mac_native_window {
-    void *metal_layer;      /* CAMetalLayer* */
-    int32_t width;
-    int32_t height;
-    int32_t format;
-} mac_native_window;
-
-static mac_native_window g_window;
+/* The game's options list at most 40 resolutions. */
+#define MAX_DISPLAY_MODES 40
 
 /* --- game thread -------------------------------------------------------- */
 typedef struct {
@@ -120,24 +117,67 @@ static uint32_t vk_for_event(NSEvent *ev) {
         case 111: return PORT_VK_F1 + 11;
         default: break;
     }
-    NSString *s = ev.charactersIgnoringModifiers;
+    /* The key's character with no modifiers, in the active layout. Not
+     * charactersIgnoringModifiers: that still applies Shift, so Shift+2 gave
+     * '@', which maps to no virtual key, and the press was dropped. */
+    NSString *s = [ev charactersByApplyingModifiers:0];
     if (s.length > 0) {
         unichar c = [s characterAtIndex:0];
         if (c >= 'a' && c <= 'z') return (uint32_t)('A' + (c - 'a'));
         if (c >= 'A' && c <= 'Z') return (uint32_t)c;
         if (c >= '0' && c <= '9') return (uint32_t)c;
+        /* Punctuation by the character it types, as Windows assigns VK_OEM_*
+         * codes for the active layout (Dvorak's ; key is VK_OEM_1). Both the
+         * plain and the shifted character, since Shift may change between
+         * key down and key up. */
+        static const struct { char plain, shifted; uint8_t vk; } oem[] = {
+            { ';', ':', 0xBA },  /* VK_OEM_1 */
+            { '=', '+', 0xBB },  /* VK_OEM_PLUS */
+            { ',', '<', 0xBC },  /* VK_OEM_COMMA */
+            { '-', '_', 0xBD },  /* VK_OEM_MINUS */
+            { '.', '>', 0xBE },  /* VK_OEM_PERIOD */
+            { '/', '?', 0xBF },  /* VK_OEM_2 */
+            { '`', '~', 0xC0 },  /* VK_OEM_3 */
+            { '[', '{', 0xDB },  /* VK_OEM_4 */
+            { '\\', '|', 0xDC }, /* VK_OEM_5 */
+            { ']', '}', 0xDD },  /* VK_OEM_6 */
+            { '\'', '"', 0xDE }, /* VK_OEM_7 */
+        };
+        for (size_t i = 0; i < sizeof oem / sizeof oem[0]; i++)
+            if (c == (unichar)oem[i].plain || c == (unichar)oem[i].shifted) return oem[i].vk;
     }
     return 0;
 }
 
-@interface GameView : NSView
+/* The character a key-down types with the active layout and modifiers, as
+ * Windows-1252 (equal to Unicode for 0x20..0x7E and 0xA0..0xFF), or 0 for
+ * control keys and characters outside that range. */
+static uint32_t typed_char_for_event(NSEvent *ev) {
+    NSString *s = ev.characters;
+    if (s.length != 1) return 0;
+    unichar c = [s characterAtIndex:0];
+    if ((c >= 0x20 && c <= 0x7E) || (c >= 0xA0 && c <= 0xFF)) return c;
+    return 0;
+}
+
+/* Command shortcuts belong to the menu bar, not to the game. */
+static BOOL is_app_shortcut(NSEvent *ev) {
+    return (ev.modifierFlags & NSEventModifierFlagCommand) != 0;
+}
+
+@interface GameView : GameSurfaceView
 @end
 @implementation GameView
 - (BOOL)acceptsFirstResponder { return YES; }
 - (void)keyDown:(NSEvent *)ev {
+    if (is_app_shortcut(ev)) return;
     autopilot_stop();                   /* the player takes over */
+    [NSCursor setHiddenUntilMouseMoves:YES];
     uint32_t vk = vk_for_event(ev);
-    if (vk) port_post_host_input(PORT_GU_INPUT_KEY_DOWN, 0, 0, vk);
+    if (!vk) return;
+    uint32_t typed = typed_char_for_event(ev);
+    if (typed) port_post_host_input(PORT_GU_INPUT_TEXT, vk, 0, typed);
+    port_post_host_input(PORT_GU_INPUT_KEY_DOWN, 0, 0, vk);
 }
 - (void)keyUp:(NSEvent *)ev {
     uint32_t vk = vk_for_event(ev);
@@ -161,50 +201,102 @@ static uint32_t vk_for_event(NSEvent *ev) {
 }
 @end
 
+/* --- menu bar ------------------------------------------------------------ */
+static NSMenuItem *menu_item(NSString *title, SEL action, NSString *key,
+                             NSEventModifierFlags modifiers) {
+    NSMenuItem *item = [[[NSMenuItem alloc] initWithTitle:title action:action
+                                            keyEquivalent:key] autorelease];
+    item.keyEquivalentModifierMask = modifiers;
+    return item;
+}
+
+static NSMenu *submenu(NSMenu *bar, NSString *title) {
+    NSMenuItem *holder = [[[NSMenuItem alloc] initWithTitle:title action:NULL
+                                              keyEquivalent:@""] autorelease];
+    NSMenu *menu = [[[NSMenu alloc] initWithTitle:title] autorelease];
+    holder.submenu = menu;
+    [bar addItem:holder];
+    return menu;
+}
+
+/* Application, View and Window menus with the standard macOS shortcuts. The
+ * View menu's full-screen item goes to the key window (toggleFullScreen:). */
+static void install_main_menu(NSString *appName) {
+    const NSEventModifierFlags cmd = NSEventModifierFlagCommand;
+    NSMenu *bar = [[[NSMenu alloc] init] autorelease];
+
+    NSMenu *app = submenu(bar, appName);
+    [app addItem:menu_item([@"About " stringByAppendingString:appName],
+                           @selector(orderFrontStandardAboutPanel:), @"", 0)];
+    [app addItem:[NSMenuItem separatorItem]];
+    [app addItem:menu_item([@"Hide " stringByAppendingString:appName], @selector(hide:), @"h", cmd)];
+    [app addItem:menu_item(@"Hide Others", @selector(hideOtherApplications:), @"h",
+                           cmd | NSEventModifierFlagOption)];
+    [app addItem:menu_item(@"Show All", @selector(unhideAllApplications:), @"", 0)];
+    [app addItem:[NSMenuItem separatorItem]];
+    [app addItem:menu_item([@"Quit " stringByAppendingString:appName], @selector(terminate:), @"q", cmd)];
+
+    NSMenu *view = submenu(bar, @"View");
+    [view addItem:menu_item(@"Enter Full Screen", @selector(toggleFullScreen:), @"f",
+                            cmd | NSEventModifierFlagControl)];
+
+    NSMenu *window = submenu(bar, @"Window");
+    [window addItem:menu_item(@"Minimize", @selector(performMiniaturize:), @"m", cmd)];
+    [window addItem:menu_item(@"Zoom", @selector(performZoom:), @"", 0)];
+    [window addItem:[NSMenuItem separatorItem]];
+    [window addItem:menu_item(@"Bring All to Front", @selector(arrangeInFront:), @"", 0)];
+
+    NSApp.mainMenu = bar;
+    NSApp.windowsMenu = window;
+}
+
+/* --- display ------------------------------------------------------------- */
+/* Game thread, after CreateDevice/Reset: the resolution chosen in the game's
+ * options. The window follows its aspect ratio. */
+static void backbuffer_changed(void *context, int width, int height) {
+    GameWindowController *controller = (GameWindowController *)context;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [controller setGameResolution:NSMakeSize(width, height)];
+    });
+}
+
+/* The resolutions the game's options offer: the screen's size in pixels and
+ * in points, and the common sizes that fit on it. */
+static void offer_display_modes(NSScreen *screen) {
+    static uint32_t sizes[2 * MAX_DISPLAY_MODES];
+    NSSize desktop = NSZeroSize;
+    uint32_t count = GameDisplayModes(screen, sizes, MAX_DISPLAY_MODES, &desktop);
+    port_set_display_modes((int)desktop.width, (int)desktop.height, sizes, (int)count);
+    fprintf(stderr, "PORT_NOTE display %.0fx%.0f, %u resolutions offered\n",
+            desktop.width, desktop.height, count);
+}
+
 @interface AppDelegate : NSObject <NSApplicationDelegate>
-@property(assign) NSWindow *window;
-@property(assign) CAMetalLayer *layer;
+@property(retain) GameWindowController *windowController;
 @property(copy) NSString *gameRoot;
 @property(copy) NSString *userRoot;
 @property(copy) NSString *nlsPath;
 @property(assign) BOOL skipIntro;
+@property(assign) int fullScreen;        /* 1 / 0 from the command line, -1: as last time */
 @end
 @implementation AppDelegate
 - (void)applicationDidFinishLaunching:(NSNotification *)note {
-    NSRect frame = NSMakeRect(0, 0, 1280, 720);
-    self.window = [[NSWindow alloc]
-        initWithContentRect:frame
-                  styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
-                            NSWindowStyleMaskMiniaturizable
-                    backing:NSBackingStoreBuffered
-                      defer:NO];
-    [self.window setTitle:@"Burnout Paradise (macOS port)"];
-    [self.window center];
+    NSString *title = @"Burnout Paradise (macOS port)";
+    install_main_menu(@"Burnout Paradise");
 
-    GameView *view = [[GameView alloc] initWithFrame:frame];
-    view.wantsLayer = YES;
-    self.layer = [CAMetalLayer layer];
-    self.layer.device = MTLCreateSystemDefaultDevice();
-    self.layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
-    self.layer.framebufferOnly = YES;
-    /* The game renders at the window's size in points; a Retina-scaled
-     * drawable would be four times that and show the frame in one corner.
-     * Scale 1 makes the drawable match, and the compositor scales it up. */
-    self.layer.contentsScale = 1.0;
-    self.layer.drawableSize = frame.size;
-    view.layer = self.layer;
-    [self.window setContentView:view];
-    [self.window makeFirstResponder:view];
-    [self.window makeKeyAndOrderFront:nil];
+    GameView *view = [[[GameView alloc] initWithFrame:NSMakeRect(0, 0, 1280, 720)] autorelease];
+    self.windowController = [[[GameWindowController alloc] initWithView:view title:title] autorelease];
+    BOOL fullScreen = self.fullScreen >= 0 ? self.fullScreen != 0 : GameWindowPrefersFullScreen();
+    [self.windowController showWindowInFullScreen:fullScreen];
 
-    g_window.metal_layer = (__bridge void *)self.layer;
-    g_window.width = 1280;
-    g_window.height = 720;
-    g_window.format = 0;
+    offer_display_modes(self.windowController.window.screen ?: NSScreen.mainScreen);
+    port_set_backbuffer_listener(backbuffer_changed, self.windowController);
 
     /* The window record is only stored by the image; hand it over before the
-     * game thread exists so Direct3D never sees a missing window. */
-    port_set_native_window(&g_window, g_window.width, g_window.height);
+     * game thread exists so Direct3D never sees a missing window. The view
+     * keeps its size current from now on. */
+    MacNativeWindow *record = view.nativeWindow;
+    port_set_native_window(record, record->width, record->height);
 
     /* The game thread reads these after we return, and UTF8String buffers
      * only live as long as the current autorelease pool: keep own copies. */
@@ -314,14 +406,16 @@ static void log_to_file_without_terminal(const char *user) {
 
 int main(int argc, char **argv) {
     const char *game = NULL, *user = NULL, *nls = NULL;
-    int skip_intro = 0;
+    int skip_intro = 0, full_screen = -1;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--game") && i + 1 < argc) game = argv[++i];
         else if (!strcmp(argv[i], "--user") && i + 1 < argc) user = argv[++i];
         else if (!strcmp(argv[i], "--nls") && i + 1 < argc) nls = argv[++i];
         else if (!strcmp(argv[i], "--skip-intro")) skip_intro = 1;
+        else if (!strcmp(argv[i], "--fullscreen")) full_screen = 1;
+        else if (!strcmp(argv[i], "--windowed")) full_screen = 0;
         else {
-            fprintf(stderr, "usage: %s [--game <game folder>] [--user <dir>] [--nls <c_1252.nls>] [--skip-intro]\n", argv[0]);
+            fprintf(stderr, "usage: %s [--game <game folder>] [--user <dir>] [--nls <c_1252.nls>] [--skip-intro] [--fullscreen | --windowed]\n", argv[0]);
             return 2;
         }
     }
@@ -335,10 +429,18 @@ int main(int argc, char **argv) {
     }
     log_to_file_without_terminal(user);
     setenv("PORT_USER_ROOT", user, 1);
+    /* When the runtime stops the game (an unimplemented API, a fault) it
+     * writes the details here as well as to stderr, so a run started from a
+     * terminal still leaves a record. An explicit PORT_TRAP_DETAIL wins. */
+    {
+        static char trap_detail[1100];
+        snprintf(trap_detail, sizeof trap_detail, "%s/port-trap-detail.txt", user);
+        setenv("PORT_TRAP_DETAIL", trap_detail, 0);
+    }
     /* --skip-intro: no logo videos, no city tour (runtime, PORT_SKIP_INTRO),
      * and the start screens confirmed automatically (autopilot_start). */
     if (skip_intro) setenv("PORT_SKIP_INTRO", "1", 1);
-    setenv("DXVK_WSI_DRIVER", "Android", 1);
+    setenv("DXVK_WSI_DRIVER", "macOS", 1);
     /* Keep DXVK's shader cache with this app's data, not in the shared
      * ~/.cache/dxvk that every DXVK program on the machine uses. */
     {
@@ -355,6 +457,7 @@ int main(int argc, char **argv) {
         AppDelegate *delegate = [[AppDelegate alloc] init];
         delegate.userRoot = [NSString stringWithUTF8String:user];
         delegate.skipIntro = skip_intro != 0;
+        delegate.fullScreen = full_screen;
         delegate.gameRoot = game ? [NSString stringWithUTF8String:game] : choose_game_folder();
         if (!delegate.gameRoot) { fprintf(stderr, "no game folder chosen\n"); return 2; }
         delegate.nlsPath = nls ? [NSString stringWithUTF8String:nls] : find_nls(delegate.userRoot);

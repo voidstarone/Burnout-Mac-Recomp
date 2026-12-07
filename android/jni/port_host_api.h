@@ -103,7 +103,12 @@ enum {
     PORT_GU_INPUT_RESIZE = 5,
     PORT_GU_INPUT_CLOSE = 6,
     PORT_GU_INPUT_FOCUS_GAINED = 7,
-    PORT_GU_INPUT_FOCUS_LOST = 8
+    PORT_GU_INPUT_FOCUS_LOST = 8,
+    /* x = virtual key, code = the Windows-1252 character (0x20..0xFF) its next
+     * key-down types with the active layout and modifiers. Post it right
+     * before that PORT_GU_INPUT_KEY_DOWN so text entry gets shifted and
+     * layout-specific characters ('@', lower case, ...). */
+    PORT_GU_INPUT_TEXT = 9
 };
 
 /* Handle-free input entry point (preferred over the gu_* fallback):

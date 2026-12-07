@@ -94,7 +94,7 @@ if bad:
     print('BUILD_FAILED', len(bad), bad[:10]); sys.exit(1)
 
 host_obj = OUT / 'obj' / 'mac_host.o'
-r = subprocess.run([CC, '-O2', '-std=gnu11', *COMMON, *INC, '-c', str(host), '-o', str(host_obj)],
+r = subprocess.run([CC, '-O2', '-std=gnu11', *COMMON, *INC, '-I', str(ROOT / 'macos'), '-c', str(host), '-o', str(host_obj)],
                    capture_output=True, text=True)
 if r.returncode:
     print('FAIL mac_host.m', r.stderr[-1500:]); sys.exit(1)
@@ -105,8 +105,15 @@ r = subprocess.run([CC, '-O2', '-fobjc-arc', '-std=gnu11', *COMMON, *INC,
 if r.returncode:
     print('FAIL mac_camera.m', r.stderr[-1500:]); sys.exit(1)
 
+window_obj = OUT / 'obj' / 'mac_game_window.o'
+r = subprocess.run([CC, '-O2', '-fobjc-arc', '-std=gnu11', *COMMON, *INC,
+                    '-c', str(ROOT / 'macos' / 'mac_game_window.m'), '-o', str(window_obj)],
+                   capture_output=True, text=True)
+if r.returncode:
+    print('FAIL mac_game_window.m', r.stderr[-1500:]); sys.exit(1)
+
 exe = OUT / 'burnout-mac'
-(OUT / 'link.rsp').write_text('\n'.join(str(o) for o in objs) + '\n' + str(host_obj) + '\n' + str(camera_obj))
+(OUT / 'link.rsp').write_text('\n'.join(str(o) for o in objs + [host_obj, camera_obj, window_obj]))
 r = subprocess.run([CXX, '-o', str(exe), f'@{OUT / "link.rsp"}', str(args.jit_lib.resolve()), *EXTRA_LIBS,
                     '-framework', 'Cocoa', '-framework', 'Metal', '-framework', 'QuartzCore',
                     '-framework', 'CoreAudio', '-framework', 'AudioToolbox',

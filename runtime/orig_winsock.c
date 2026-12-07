@@ -23,6 +23,7 @@
 #include "static_threads.h"
 #include "guest_sync_objects.h"
 #include "orig_bridges.h"
+#include "port_online.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -148,7 +149,12 @@ static int ws_socket(const uint32_t *a, uint32_t *r) {      /* (af, type, protoc
     if (GA(0) != 2) { set_error(WSAEAFNOSUPPORT_); return GM_OK; }
     if (GA(1) != 1 && GA(1) != 2) { set_error(WSAESOCKTNOSUPPORT_); return GM_OK; }
     int fd = socket(AF_INET, (GA(1) == 1 ? SOCK_STREAM : SOCK_DGRAM) | SOCK_CLOEXEC, (int)GA(2));
-    if (fd < 0) { set_error(map_errno(errno)); return GM_OK; }
+    if (fd < 0) {
+        int err = errno;
+        if (trace()) fprintf(stderr, "PORT_NET socket(type=%u proto=%u) failed: %s\n", GA(1), GA(2), strerror(err));
+        set_error(map_errno(err));
+        return GM_OK;
+    }
     uint32_t s = new_socket(fd);
     if (s == INVALID_SOCKET_) { close(fd); set_error(WSAEMFILE_); return GM_OK; }
     if (trace()) fprintf(stderr, "PORT_NET socket(type=%u proto=%u) -> 0x%X\n", GA(1), GA(2), s);
@@ -280,6 +286,7 @@ static int ws_recvfrom(const uint32_t *a, uint32_t *r) {    /* (s, buf, len, fla
     ssize_t n = recvfrom(fd, G(GA(1)), GA(2), flags, (struct sockaddr *)&sa, &len); int err = errno;
     st_machine_reacquire(held);
     if (n < 0) FAIL(map_errno(err));
+    if (trace()) fprintf(stderr, "PORT_NET recvfrom(0x%X) -> %zd bytes from %s:%u\n", GA(0), n, inet_ntoa(sa.sin_addr), ntohs(sa.sin_port));
     addr_out(GA(4), GA(5), &sa);
     *r = (uint32_t)n;
     return GM_OK;
@@ -341,6 +348,7 @@ static void *completion_thread(void *unused) {
             msg.msg_iov = iov; msg.msg_iovlen = p->nbufs; msg.msg_name = &sa; msg.msg_namelen = sizeof sa;
             ssize_t n = recvmsg(p->fd, &msg, MSG_DONTWAIT);
             if (n < 0 && (errno == EAGAIN || errno == EINTR)) continue;
+            if (trace()) fprintf(stderr, "PORT_NET WSARecv(0x%X) completed later -> %zd bytes from %s:%u\n", p->sock, n, inet_ntoa(sa.sin_addr), ntohs(sa.sin_port));
             if (n < 0) complete(p, 0xC0000000u | map_errno(errno), 0, NULL);
             else complete(p, 0, (uint32_t)n, &sa);
         }
@@ -401,6 +409,7 @@ static int wsa_recv_common(const uint32_t *a, uint32_t *r, uint32_t from, uint32
             if (write(g_wake[1], "x", 1) < 0) { }
             FAIL(WSA_IO_PENDING_);
         }
+        if (n >= 0 && trace()) fprintf(stderr, "PORT_NET WSARecv(0x%X) completed at once -> %zd bytes from %s:%u\n", GA(0), n, inet_ntoa(sa.sin_addr), ntohs(sa.sin_port));
         if (n >= 0) {                                       /* completed at once: result stored and event signalled */
             uint32_t got = (uint32_t)n, zero = 0;
             memcpy(G(overlapped), &zero, 4); memcpy(G(overlapped + 4), &got, 4);
@@ -633,8 +642,12 @@ static uint32_t resolve_error(int e) {
     }
 }
 /* Resolves through the host resolver; PORT_OFFLINE resolves only numeric
- * addresses and "localhost" (there is no name service without a network). */
+ * addresses and "localhost" (there is no name service without a network).
+ * With PORT_ONLINE_SERVER, EA host names resolve to that server (port_online.h). */
 static int host_lookup(const char *node, const char *service, int socktype, int protocol, int flags, struct addrinfo **out) {
+    const char *asked = node;
+    node = port_online_redirect(node);
+    if (trace() && node != asked) fprintf(stderr, "PORT_NET redirect '%s' -> '%s'\n", asked, node);
     struct addrinfo hints; memset(&hints, 0, sizeof hints);
     hints.ai_family = AF_INET; hints.ai_socktype = socktype; hints.ai_protocol = protocol; hints.ai_flags = flags;
     if (offline() && node && strcmp(node, "localhost")) hints.ai_flags |= AI_NUMERICHOST;

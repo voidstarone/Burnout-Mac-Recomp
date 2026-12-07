@@ -27,6 +27,9 @@
  *     documented NTE_BAD_KEYSET instead of inventing a key store).
  *   - CryptGenRandom: real bytes from getrandom(2) (fallback /dev/urandom).
  *   - CryptReleaseContext.
+ *   - CryptCreateHash / CryptHashData / CryptGetHashParam / CryptDestroyHash
+ *     for unkeyed MD5 and SHA-1 (runtime/host_digest.c); keyed hashes are a
+ *     named stop, other algorithms NTE_BAD_ALGID.
  *
  * Documented limits (all named stops or documented Win32 errors):
  *   - REG_OPTION_VOLATILE / CREATE_LINK / BACKUP_RESTORE, non-NULL security
@@ -153,6 +156,14 @@ int gax_crypt_gen_random(GuestAdvapiExtra *, const uint32_t *args,
                          uint32_t *result);
 int gax_crypt_release_context(GuestAdvapiExtra *, const uint32_t *args,
                               uint32_t *result);
+int gax_crypt_create_hash(GuestAdvapiExtra *, const uint32_t *args,
+                          uint32_t *result);
+int gax_crypt_hash_data(GuestAdvapiExtra *, const uint32_t *args,
+                        uint32_t *result);
+int gax_crypt_get_hash_param(GuestAdvapiExtra *, const uint32_t *args,
+                             uint32_t *result);
+int gax_crypt_destroy_hash(GuestAdvapiExtra *, const uint32_t *args,
+                           uint32_t *result);
 
 /* Registration list for runtime/win32_api_table.c (wired later). */
 typedef struct {

@@ -838,6 +838,8 @@ int port_post_host_input(uint32_t type, uint32_t x, uint32_t y, uint32_t code) {
         ain_transition(ain, code, 0, AIN_SRC_KEYBOARD,
                        type == GU_INPUT_KEY_DOWN ? 1u : 0u);
         return GM_OK;
+    case GU_INPUT_TEXT:
+        return ain_post(ain, GU_INPUT_TEXT, x, 0, code, 0, 0);
     case GU_INPUT_RESIZE:
         return ain_set_surface_size(ain, x, y);
     case GU_INPUT_CLOSE:

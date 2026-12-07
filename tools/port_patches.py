@@ -26,6 +26,11 @@ the original behaviour stays available. The game files are not modified.
                       With PORT_SIM_HZ=120 it loads 1/120 (the game's own
                       constant at 0x00A5B910) instead.
 
+  own-dlc-car-packs   The paid DLC cars (store packs 23..37) are owned from
+                      the start; see runtime/port_dlc.h.
+                      Runtime switch: PORT_DLC_CARS=0 restores the game's own
+                      ownership.
+
 Usage: tools/port_patches.py <generated lift dir>
 """
 import re, sys
@@ -71,6 +76,15 @@ PATCHES = [
      '          }\n'
      '          g_eax = saved[0]; g_ebx = saved[1]; g_ecx = saved[2]; g_edx = saved[3]; g_esi = saved[4]; g_edi = saved[5]; g_ebp = saved[6]; g_esp = saved[7];\n'
      '      } }\n'),
+    # own-dlc-car-packs: the owned byte per store pack lives at 0x0100EFB4;
+    # packs 23..37 are the 15 paid DLC cars (runtime/port_dlc.h). EA's store
+    # is gone, so the port marks them owned at the entry of the grant routine
+    # 0x0050C280, which then awards the cars itself. Listed after
+    # grant-added-vehicles so it runs first (each patch goes in at the top,
+    # and re-applying grant-added-vehicles strips both before this one is
+    # added again). PORT_DLC_CARS=0 turns it off.
+    ('own-dlc-car-packs', 0x0050C280,
+     '    { extern void port_dlc_own_car_packs(void); port_dlc_own_car_packs(); }   /* port patch own-dlc-car-packs (tools/port_patches.py) */\n'),
     # added-vehicles-no-pack: 0x006FC030(ecx = vehicle list entry) returns the
     # store pack a car belongs to (index into 0x0100EFB4); every Paradise car
     # that is not one of 15 listed DLC cars maps to 0x16 ("Time Savers"), and
@@ -82,6 +96,16 @@ PATCHES = [
      '      if (port_is_added_vehicle(MEM32(g_ecx), MEM32(g_ecx + 4u))) { g_eax = 0x26u; g_next = MEM32(g_esp); g_esp += 4; return; } }\n'),
     ('msg-spy-005B0200', 0x005B0200, _msg_spy(0x005B0200)),
     ('msg-spy-005D6130', 0x005D6130, _msg_spy(0x005D6130)),
+    # online-ssl-takeover: 0x00868A40 is DirtySDK ProtoSSLConnect (state in
+    # ESI, iSecure in EAX, address string at [esp+4], address at [esp+8], port
+    # at [esp+12]); with iSecure = 0 the reset helper 0x00867220 frees the SSL
+    # state and the connection is plain TCP. The game's SSL is SSL 3.0 with
+    # RC4 only, so for our own server the port carries the connection instead
+    # (runtime/port_online.h, docs/ONLINE-SECURITY.md rule 3).
+    ('online-ssl-takeover', 0x00868A40,
+     '    { extern int port_online_takes_over_ssl(const char *address); extern uint8_t *port_flat_base(void);   /* port patch online-ssl-takeover (tools/port_patches.py) */\n'
+     '      uint32_t address = MEM32(g_esp + 4u);\n'
+     '      if (g_eax && address && port_online_takes_over_ssl((const char *)port_flat_base() + address)) g_eax = 0; }\n'),
     ('skip-online-login', 0x005E9980,
      '    { extern int port_skip_online_login, port_skip_online_args, port_skip_online_keep;   /* port patch skip-online-login (tools/port_patches.py) */\n'
      '      extern int port_guest_stdcall(uint32_t va, const uint32_t *args, uint32_t count, uint32_t *result);\n'
