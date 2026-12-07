@@ -15,6 +15,7 @@
  * (port_online_plaintext_allowed); otherwise every call here is a no-op and
  * the plain host socket call is made. */
 #include <stddef.h>
+#include <stdint.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <netinet/in.h>
@@ -29,6 +30,13 @@ void port_relay_observe_stream(int fd, const void *data, size_t length);
 
 /* Whether `to` is a player's virtual address (100.64.0.0/10). */
 int port_relay_is_virtual(const struct sockaddr_in *to);
+
+/* Records the port the game asked to bind datagram socket `fd` to
+ * (network byte order; 0 for "any"). When that port was taken and the socket
+ * got another one (a second copy of the game on this machine), datagrams
+ * still name the requested port as their source: the game finds its peers by
+ * address and port, and expects every player on the game's own port. */
+void port_relay_note_bind(int fd, uint16_t requested_port);
 
 /* Sends `length` bytes to virtual address `to` through the relay, from
  * datagram socket `fd`. Returns `length` or -1 with errno set (ENETUNREACH

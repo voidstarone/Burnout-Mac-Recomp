@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 pub mod accounts;
+pub mod bot;
 pub mod capture;
 pub mod clock;
 pub mod games;
@@ -15,5 +16,6 @@ pub mod login_tokens;
 pub mod qos;
 pub mod random;
 pub mod relay;
+pub mod relay_recording;
 pub mod settings;
 pub mod throttle;

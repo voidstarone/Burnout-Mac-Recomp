@@ -15,6 +15,9 @@ server/target/release/paradise-server add-account <name> --accounts server/accou
 PORT_ONLINE_SERVER=127.0.0.1 PORT_TRACE_NET=1 out/macos/burnout-mac --game <game folder> --skip-intro
 ```
 
+Second game copies (`--user`) and bot players (`paradise-bot`):
+[ONLINE-CLIENTS.md](ONLINE-CLIENTS.md).
+
 The server prints every packet (password fields are never shown). An
 unattended `--skip-intro` run signs in by itself about two times in three
 (saved credentials plus the automatic Enter presses), so the sign-in can be
@@ -95,6 +98,68 @@ loop polls every 100 ms), `relay.rs`.
 Next: a two-player test (second account, second `--user` folder); watch
 `[relay]` drop counts and whether peers connect (`PORT_TRACE_NET=1`). Then
 `+ses` (the `play` event, handler 0x008826E0) if races need it, `glea`.
+
+## Kicks and the peer connection request (2026-12-07)
+
+First test with bots in a real player's game (docs/ONLINE-CLIENTS.md): the
+game, as session host, sent each bot a 16-byte UDP datagram through the relay
+about 10 times a second, the same bytes every time, e.g.
+
+```text
+00000001 c6bf0316 0001 c454 0030 b2b1     (to bot1)
+00000001 b73f4b25 0001 c454 0030 b2b2     (to bot2)
+```
+
+(4 bytes always 1, 4 bytes different for each peer, 6 bytes the same for
+every peer, then a last byte numbering the peer: 1, 2, 3). After about 9 s
+with no answer it sent `gset KICK=bot1 KICK_REASON=3 KICK_SET=0`. The server
+did not know `gset`, closed the host's connection, and the player was signed
+out. Now handled: only the session host may kick; the kicked player gets a
+`+who` without `G`, the others a fresh `+mgm`; any other `gset` form gets
+`invp` instead of a closed connection.
+
+Next: the answer to that connection request. Record it from two game copies
+(the relay sees both directions), then let `paradise-bot` answer it so bots
+stay in a real game.
+
+## Two game copies: peer link does not come up (2026-12-07, open)
+
+Recorded with `serve --relay-dump DIR` (every relayed payload, both ways).
+
+Peer packets (DirtySock CommUDP-like), all big-endian, 16-byte header:
+
+```text
+word0  type (1, 2, 4, 5 in the handshake) or, for data, (extra << 28) | seq
+word1  session id (handshake; the same on both sides) or ack (data)
+word2  sender's name hash      word3  receiver's name hash
+```
+
+Name hash, confirmed for rat, riv, bot1..3 (game loop at 0x00882820):
+`h = 0; for c in persona: h = ((h << 5) ^ (h >> 27, arithmetic)) ^ c`.
+Seen: 1 is answered with 5, then both send 2; data starts at seq 0x100 with
+ack 0xff; `extra` = older unacked packets bundled after the current one;
+type 4 appears to ask for a resend.
+
+Fixed on the way:
+- Runtime: datagrams through the relay named the socket's real port, which
+  differs for a second copy on one Mac; the peer then ignored them. The
+  relay now carries the port the game asked to bind
+  (`port_relay_note_bind`). The game's peer traffic is on UDP port 1000
+  (socket bound with port 1000), not 7673.
+- Server: `rvup` (rivals update, `RIVAL0=,,,,,,,,,,,,<persona>`) answered;
+  unknown, it closed both players' connections after a kick.
+
+Still broken: with ports right and every datagram delivered intact, both
+copies keep resending handshake types 1 and 2 for the whole session and
+neither accepts the other's data packets (the acks never move past the
+peer's first, empty data packet). The host kicks the other player after
+about 9 s (`gset KICK=<persona> KICK_REASON=3`). No `+ses` is ever sent:
+next, find what the game needs before it treats a peer as connected. Leads:
+the player-list update routine 0x008826E0 adds each new player to the
+connection manager (0x0085D280) with a value from game-record field +0x27D8,
+used when +0x27D4 is set (always 1, set at 0x00882F4B); +0x27D8 is written
+by game code at 0x00651F62 (0) and 0x006520F8 (1). Then the `+ses` push
+(handler for the `play` event).
 
 ## Remember me (2026-12-07)
 

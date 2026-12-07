@@ -21,6 +21,8 @@ pub const GPSC: Tag = Tag::new(b"gpsc");
 pub const GDEL: Tag = Tag::new(b"gdel");
 /// Matchmaking search; `CANCEL=1` stops one (seen after leaving a game).
 pub const GSEA: Tag = Tag::new(b"gsea");
+/// Change the game; the session host kicks a player with it (`KICK=`).
+pub const GSET: Tag = Tag::new(b"gset");
 /// Pushed by the server: the game the player is in (handler 0x00884400,
 /// raised to the game as the `game` event).
 pub const MGM: Tag = Tag::new(b"+mgm");
@@ -276,9 +278,42 @@ impl GseaCancel {
     }
 }
 
+/// `gset` with `KICK`: the session host removes a player. Captured body:
+/// `KICK=bot1 KICK_REASON=3 KICK_SET=0`, sent about 9 s after the bot
+/// joined without answering the game's peer connection requests (so 3 is
+/// probably "did not connect"). Other `gset` forms (game settings) have not
+/// been seen and are refused.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GsetKick {
+    /// Persona of the player to remove.
+    pub persona: Vec<u8>,
+    pub reason: u32,
+}
+
+impl GsetKick {
+    pub fn parse(packet: &Packet, limits: &FieldLimits) -> Result<Self, MessageError> {
+        let fields = request_fields(packet, &["KICK", "KICK_REASON", "KICK_SET"], limits)?;
+        let persona = fields.get("KICK").ok_or(MessageError::MissingField("KICK"))?;
+        if persona.is_empty() || persona.len() > 0x23 || !persona.iter().all(u8::is_ascii_graphic) {
+            return Err(MessageError::BadField("KICK"));
+        }
+        optional_number(&fields, "KICK_SET")?;
+        Ok(Self { persona: persona.to_vec(), reason: optional_number(&fields, "KICK_REASON")?.unwrap_or(0) })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_captured_kick() {
+        let packet = Packet::new(GSET, Tag::ZERO, b"KICK=bot1\nKICK_REASON=3\nKICK_SET=0\n\0".to_vec());
+        let kick = GsetKick::parse(&packet, &FieldLimits::default()).unwrap();
+        assert_eq!((kick.persona.as_slice(), kick.reason), (&b"bot1"[..], 3));
+        let settings = Packet::new(GSET, Tag::ZERO, b"PARAMS=x\n\0".to_vec());
+        assert!(GsetKick::parse(&settings, &FieldLimits::default()).is_err());
+    }
 
     /// The `gqwk` the game sent when the player picked online Freeburn.
     pub(crate) fn captured_gqwk() -> Packet {

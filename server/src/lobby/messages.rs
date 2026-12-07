@@ -793,14 +793,17 @@ impl HchkRequest {
 /// and an empty body, which the game reads as "no entries": `rrlc`/`rrgt`
 /// replies are token lists (strtok, 0x00683AA5) and empty yields none; the
 /// `gelo` ratings default to 0. Uploads are not stored: results need the
-/// checks of docs/ONLINE-SECURITY.md (rules 14-16) first.
+/// checks of docs/ONLINE-SECURITY.md (rules 14-16) first. `rvup` (rivals
+/// update, `RIVAL0=,,,,,,,,,,,,<persona>`) is sent by both players when one
+/// leaves a game; rivals are not kept yet either.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StatsRequest {
     pub command: Tag,
 }
 
 impl StatsRequest {
-    pub const COMMANDS: [Tag; 7] = [
+    pub const COMMANDS: [Tag; 8] = [
+        Tag::new(b"rvup"),
         Tag::new(b"rrlc"),
         Tag::new(b"rrgt"),
         Tag::new(b"rrup"),
@@ -913,7 +916,7 @@ impl SlstReply {
 }
 
 /// `$` followed by an even number of hex digits.
-fn decode_dollar_hex(value: &[u8]) -> Option<Vec<u8>> {
+pub fn decode_dollar_hex(value: &[u8]) -> Option<Vec<u8>> {
     let digits = value.strip_prefix(b"$")?;
     if digits.len() % 2 != 0 {
         return None;
@@ -928,7 +931,7 @@ fn decode_dollar_hex(value: &[u8]) -> Option<Vec<u8>> {
         .collect()
 }
 
-fn encode_dollar_hex(bytes: &[u8]) -> String {
+pub fn encode_dollar_hex(bytes: &[u8]) -> String {
     std::iter::once('$'.to_string()).chain(bytes.iter().map(|b| format!("{b:02x}"))).collect()
 }
 
@@ -1192,6 +1195,8 @@ SKU=PC\nSLUS=07604772/US\nSDKVERS=6.4.0.0\nBUILDDATE=\"Feb  2 2009\"\n\0";
         let odd = Packet::new(Tag::new(b"rrlc"), Tag::ZERO, b"SKEY=\nHACK=1\n\0".to_vec());
         assert!(StatsRequest::parse(&odd, &limits).is_err());
         assert!(StatsRequest::parse(&Packet::new(Tag::new(b"gelo"), Tag::ZERO, b"X=1\n\0".to_vec()), &limits).is_ok());
+        let rvup = Packet::new(Tag::new(b"rvup"), Tag::ZERO, b"RIVAL0=,,,,,,,,,,,,riv\n\0".to_vec());
+        assert_eq!(StatsRequest::parse(&rvup, &limits).unwrap().reply().code, Tag::ZERO, "captured when a player left");
         let rent = RentRequest::parse(&Packet::new(RENT, Tag::ZERO, vec![0]), &limits).unwrap();
         assert_eq!((rent.reply().command, rent.reply().body), (RENT, vec![0]));
         let view = StatsView { id: "1".into(), description: "Best times".into(), name: "times".into() };

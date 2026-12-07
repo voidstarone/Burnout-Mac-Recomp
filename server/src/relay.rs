@@ -81,6 +81,9 @@ struct Holder {
 #[derive(Debug, PartialEq, Eq)]
 pub struct Forward {
     pub to: SocketAddr,
+    /// Virtual addresses of the sending and receiving players.
+    pub from_address: Ipv4Addr,
+    pub to_address: Ipv4Addr,
     pub datagram: Vec<u8>,
 }
 
@@ -164,13 +167,20 @@ impl Relay {
         out.extend_from_slice(&virtual_address(sender).octets());
         out.extend_from_slice(src_port);
         out.extend_from_slice(payload);
-        Ok(Forward { to, datagram: out })
+        Ok(Forward { to, from_address: virtual_address(sender), to_address: dst_addr, datagram: out })
     }
 }
 
 /// Serves the relay on `socket` until it fails. Drops are counted and
 /// printed once a minute at most.
-pub fn spawn(socket: std::net::UdpSocket, relay: Arc<Relay>, log: Arc<dyn Fn(&str) + Send + Sync>) -> std::thread::JoinHandle<()> {
+/// With `recording`, every forwarded payload is also written to disk
+/// (`crate::relay_recording`).
+pub fn spawn(
+    socket: std::net::UdpSocket,
+    relay: Arc<Relay>,
+    mut recording: Option<crate::relay_recording::RelayRecording>,
+    log: Arc<dyn Fn(&str) + Send + Sync>,
+) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         let mut buffer = vec![0u8; CLIENT_HEADER_LEN + MAX_PAYLOAD + 1];
         let mut dropped: HashMap<&'static str, u64> = HashMap::new();
@@ -188,6 +198,20 @@ pub fn spawn(socket: std::net::UdpSocket, relay: Arc<Relay>, log: Arc<dyn Fn(&st
             match relay.handle(from, &buffer[..length]) {
                 Ok(forward) => {
                     let _ = socket.send_to(&forward.datagram, forward.to);
+                    if let Some(active) = &mut recording {
+                        let payload = &forward.datagram[RELAY_HEADER_LEN..];
+                        match active.record(forward.from_address, forward.to_address, payload) {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                log("recording limit reached; recording stopped");
+                                recording = None;
+                            }
+                            Err(e) => {
+                                log(&format!("recording failed, stopped: {e}"));
+                                recording = None;
+                            }
+                        }
+                    }
                 }
                 Err(reason) => {
                     *dropped.entry(match reason {

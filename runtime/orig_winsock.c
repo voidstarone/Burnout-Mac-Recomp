@@ -169,6 +169,7 @@ static int ws_closesocket(const uint32_t *a, uint32_t *r) {
     pthread_mutex_lock(&g_sock_lock);
     g_sock[(GA(0) - SOCK_BASE) / 4u].used = 0;
     pthread_mutex_unlock(&g_sock_lock);
+    port_relay_note_bind(fd, 0);
     close(fd);
     *r = 0;
     return GM_OK;
@@ -194,6 +195,7 @@ static int ws_bind(const uint32_t *a, uint32_t *r) {        /* (s, name, namelen
         if (!(err == EADDRINUSE && port_relay_enabled() && !bind(fd, (struct sockaddr *)&any, sizeof any))) FAIL(map_errno(err));
         if (trace()) fprintf(stderr, "PORT_NET bind(0x%X): port %u in use, relay active: bound a free port\n", GA(0), ntohs(sa.sin_port));
     }
+    port_relay_note_bind(fd, sa.sin_port);
     if (trace()) fprintf(stderr, "PORT_NET bind(0x%X, %s:%u)\n", GA(0), inet_ntoa(sa.sin_addr), ntohs(sa.sin_port));
     *r = 0;
     return GM_OK;

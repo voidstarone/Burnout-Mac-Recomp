@@ -90,6 +90,17 @@ void port_relay_observe_stream(int fd, const void *data, size_t length) {
 
 int port_relay_enabled(void) { return enabled(); }
 
+/* Requested bind port per host fd (network byte order); 0: none recorded. */
+#define MAX_TRACKED_FDS 4096
+static uint16_t g_requested_port[MAX_TRACKED_FDS];
+
+void port_relay_note_bind(int fd, uint16_t requested_port) {
+    if (fd < 0 || fd >= MAX_TRACKED_FDS) return;
+    pthread_mutex_lock(&g_lock);
+    g_requested_port[fd] = requested_port;
+    pthread_mutex_unlock(&g_lock);
+}
+
 int port_relay_is_virtual(const struct sockaddr_in *to) {
     return enabled() && (ntohl(to->sin_addr.s_addr) & 0xFFC00000u) == 0x64400000u;
 }
@@ -105,10 +116,11 @@ ssize_t port_relay_sendto(int fd, const void *data, size_t length, int flags, co
     pthread_mutex_lock(&g_lock);
     int have = g_have_ticket;
     memcpy(datagram + 4, g_ticket, TICKET_LEN);
+    if (fd >= 0 && fd < MAX_TRACKED_FDS && g_requested_port[fd]) self.sin_port = g_requested_port[fd];
     pthread_mutex_unlock(&g_lock);
     if (!have) { errno = ENETUNREACH; return -1; }
     memcpy(datagram, k_magic, 4);
-    memcpy(datagram + 4 + TICKET_LEN, &self.sin_port, 2);           /* already big-endian */
+    memcpy(datagram + 4 + TICKET_LEN, &self.sin_port, 2);           /* already big-endian; the game's port */
     memcpy(datagram + 4 + TICKET_LEN + 2, &to->sin_addr, 4);
     memcpy(datagram + 4 + TICKET_LEN + 6, &to->sin_port, 2);
     memcpy(datagram + CLIENT_HEADER, data, length);

@@ -47,7 +47,7 @@ use std::thread;
 
 const USAGE: &str = "usage:
   paradise-server capture [--tcp PORT]... [--udp PORT]... [--bind ADDR] [--out DIR]
-  paradise-server serve [--bind ADDR] [--redirector-port PORT] [--lobby-port PORT] [--accounts FILE] [--login-tokens FILE] [--captures DIR]
+  paradise-server serve [--bind ADDR] [--redirector-port PORT] [--lobby-port PORT] [--accounts FILE] [--login-tokens FILE] [--captures DIR] [--relay-dump DIR]
   paradise-server add-account NAME [--accounts FILE]   (password on standard input)";
 
 /// Port the game's redirector host name is contacted on.
@@ -88,6 +88,8 @@ struct ServeArgs {
     login_tokens: Option<PathBuf>,
     /// Where the buddy-port recordings go.
     captures: PathBuf,
+    /// Where to record relayed game traffic; off when `None`.
+    relay_dump: Option<PathBuf>,
 }
 
 struct AddAccountArgs {
@@ -142,6 +144,7 @@ fn parse_serve_args(args: impl Iterator<Item = String>) -> Result<ServeArgs, Str
         accounts: PathBuf::from(DEFAULT_ACCOUNTS),
         login_tokens: None,
         captures: PathBuf::from("captures"),
+        relay_dump: None,
     };
     parse_flags(args, |flag, value| {
         match flag {
@@ -151,6 +154,7 @@ fn parse_serve_args(args: impl Iterator<Item = String>) -> Result<ServeArgs, Str
             "--accounts" => parsed.accounts = PathBuf::from(value),
             "--login-tokens" => parsed.login_tokens = Some(PathBuf::from(value)),
             "--captures" => parsed.captures = PathBuf::from(value),
+            "--relay-dump" => parsed.relay_dump = Some(PathBuf::from(value)),
             _ => return Err(format!("unknown option '{flag}'")),
         }
         Ok(())
@@ -324,9 +328,17 @@ fn run_serve(args: ServeArgs) -> std::io::Result<()> {
     let relay_socket = UdpSocket::bind((args.bind, RELAY_PORT))?;
     println!("relay listening udp/{}:{RELAY_PORT}", args.bind);
     let relay_console = Arc::clone(&console);
+    let recording = match &args.relay_dump {
+        Some(dir) => {
+            println!("relay recording forwarded game traffic to {}", dir.display());
+            Some(paradise_server::relay_recording::RelayRecording::new(dir.clone())?)
+        }
+        None => None,
+    };
     let relay_worker = paradise_server::relay::spawn(
         relay_socket,
         Arc::clone(&relay),
+        recording,
         Arc::new(move |line: &str| {
             let _guard = relay_console.lock().unwrap_or_else(|e| e.into_inner());
             println!("[relay] {line}");
