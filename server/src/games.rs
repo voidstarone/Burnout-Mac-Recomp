@@ -75,6 +75,13 @@ pub struct GameView {
     pub players: Vec<Player>,
 }
 
+impl GameSettings {
+    /// At least one player, and no more than the server allows.
+    fn sizes_ok(&self) -> bool {
+        (1..=self.max_size).contains(&self.min_size) && usize::from(self.max_size) <= MAX_PLAYERS + 1
+    }
+}
+
 impl GameView {
     /// The player that runs the session (`GPSHOST`).
     pub fn session_host(&self) -> &Player {
@@ -89,6 +96,8 @@ pub enum GameError {
     AlreadyInGame,
     /// The settings are not acceptable (sizes out of range).
     BadSettings,
+    /// Only the session host may change the game.
+    NotHost,
     /// No open game matched.
     NotFound,
 }
@@ -99,6 +108,7 @@ impl fmt::Display for GameError {
             GameError::AlreadyInGame => "already in a game",
             GameError::BadSettings => "bad game settings",
             GameError::NotFound => "no game found",
+            GameError::NotHost => "not the session host",
         })
     }
 }
@@ -130,8 +140,7 @@ impl GameDirectory {
 
     /// Creates a game with `creator` as its only player and session host.
     pub fn create(&self, creator: Player, settings: GameSettings) -> Result<GameView, GameError> {
-        let sizes_ok = (1..=settings.max_size).contains(&settings.min_size) && usize::from(settings.max_size) <= MAX_PLAYERS + 1;
-        if !sizes_ok {
+        if !settings.sizes_ok() {
             return Err(GameError::BadSettings);
         }
         let mut state = self.state();
@@ -174,6 +183,21 @@ impl GameDirectory {
             return None;
         }
         Some(game.clone())
+    }
+
+    /// Replaces the settings of game `id`, which `host` must be running.
+    /// Returns the game as it is afterwards.
+    pub fn change_settings(&self, host: UserId, id: GameId, settings: GameSettings) -> Result<GameView, GameError> {
+        if !settings.sizes_ok() {
+            return Err(GameError::BadSettings);
+        }
+        let mut state = self.state();
+        let game = state.games.get_mut(&id).ok_or(GameError::NotFound)?;
+        if game.session_host().user_id != host {
+            return Err(GameError::NotHost);
+        }
+        game.settings = settings;
+        Ok(game.clone())
     }
 
     /// The game `user` is in.

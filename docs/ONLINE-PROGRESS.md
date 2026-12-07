@@ -161,7 +161,7 @@ used when +0x27D4 is set (always 1, set at 0x00882F4B); +0x27D8 is written
 by game code at 0x00651F62 (0) and 0x006520F8 (1). Then the `+ses` push
 (handler for the `play` event).
 
-## Two copies through the public server: link opens, then a crash (2026-12-07, open)
+## Two copies through the public server: linked, playing, leaving (2026-12-07)
 
 Tested with `macos/splitscreen.sh 2` against burnout.ratbum.com (Raspberry Pi
 behind a home router). Debug aid `PORT_WATCH_COMM=1` prints each CommUDP link
@@ -182,7 +182,14 @@ CommUDP update 0x008647C0, read from the disassembly:
   data, +0x9A from-address), overlapped WSARecvFrom 0x0086E810 polled with
   WSAGetOverlappedResult by thread 0x0086E8F0; SocketRecvfrom 0x0086F250. The
   receive time goes into the from-address's sin_zero (0x0086E7B0). The
-  runtime's emulation matches what this expects.
+  WSABUF it passes lives in 0x0086E810's own stack frame (see the receive
+  fix below).
+- Data: receive 0x00864520 puts a packet into the link's ring (+0xAC entry
+  size, +0xB0 ring size, +0xB4 write, +0xB8 read; the link's Recv 0x00865BB0
+  reads) and advances +0xC0 (next reliable seq expected). It drops without
+  acknowledging a packet with no payload, an old seq, or when the ring is
+  full; a seq ahead of +0xC0 is answered with type 4 (resend). The ack sent
+  is +0xC0 - 1.
 
 First run: no link ever left state 2/3, and the host kicked the joiner after
 10 s. Cause: the router forwarded the UDP ports as TCP, so nothing reached the
@@ -196,8 +203,63 @@ layout, esp 0x3007F5A8/AC). So something writes past a stack buffer below
 0x004EE980 once a second player is linked; its callees 0x004F57F0 and
 0x004F5930 are the place to start. Suspects: a mistranslated instruction,
 jump table or call cleanup in code only multiplayer runs; or peer data the
-game trusts arriving altered. Next: catch the first write to that return-
-address slot (guest-side watch) and log the writing instruction.
+game trusts arriving altered.
+
+**Crash cause: a corrupt JIT disk cache.** `PORT_HOST_FAULT=1` caught the
+next crash in the compiled code of 0x0064519E (a switch case). In the cache
+file that record held, at code offset 0x580, the header and code of another
+record (0x00837951): two processes had appended to one cache file, each at
+its own idea of the end. Every later run loaded the mixed code and crashed
+whenever multiplayer reached it. Fixed in `jit/src/cache.rs`: the first
+process takes an exclusive `flock` on the file and is its only writer (a
+second process loads but does not extend it), and writes use append mode.
+Damaged files can be found by looking for the record magic (bytes
+`31 43 45 52`) inside another record's body.
+
+**Kick cause: lost data packets.** With the crash gone the link opened and
+both sides sent data, but neither ever acknowledged any (ack stayed 0xFF,
+send window stuck at seq 0x106); after 15 s the link timed out (host state 5)
+and the host kicked the joiner (`KICK_REASON=3`). `PORT_HOOK_VAS` on the
+update loop showed the packet record holding a data packet's length with the
+header of an old 16-byte handshake packet: the bytes never arrived. The
+runtime's overlapped `WSARecvFrom` read the caller's WSABUF array when the
+datagram arrived, but DirtySock builds it on its stack (0x0086E810), long
+reused by then, so packets went to a stale address. Windows copies the
+array when the call is made; `runtime/orig_winsock.c` now does too (and no
+longer writes lpFlags at completion). The stray writes are the likely
+source of the earlier overwritten return addresses as well.
+
+After both fixes two copies joined Freeburn, saw each other and played. The
+server then needed two more messages: the host's settings form of `gset`
+(sent when the host leaves: `NAME PASS PARAMS MINSIZE MAXSIZE CUSTFLAGS
+SYSFLAGS ROOM IDENT SESS PRIV SEED FORCE_LEAVE`, PARAMS `,,,d800b87` became
+`,,,d900b87`; the game waits for the reply, so refusing it froze the leave
+button) and `glea`, which a player who is not the host sends to leave (same
+body as `gdel`; unknown, it closed the connection and showed "unable to
+connect"). Both are handled; `glea` not yet confirmed live.
+
+Debug aid: `PORT_WATCH_RET=0x004EE980` (any list of VAs, `jit/src/watch.rs`)
+records each watched function's return-address slot on entry and compares
+it at every dispatch event (function entered or returned, host thunk,
+dispatch loop left) and after overlapped receive completions. The first
+change prints `PORT_WATCH_RET HIT` with registers, the stack around the slot
+and the thread's last 32 dispatch events: the store ran between the last
+two events. `PORT_WATCH_RET armed` lines confirm the watch was live.
+
+Debug aid: `PORT_HOST_FAULT=1` turns a SIGSEGV/SIGBUS in host code into a
+`PORT_HOST_FAULT` report: fault address, the guest function whose compiled
+code faulted and the offset into it (`ub_jit_guest_func_at`), guest
+registers, and with `PORT_WATCH_RET` the recent dispatch events. The
+compiled code of a function can be read from the JIT cache file
+(`<user>/jit_cache/ubjit-v3-*.bin`: 24-byte header, then records `REC1`, va,
+flags, code length, reloc count, relocs, code).
+
+Debug aid: `PORT_HOOK_VAS=<va>,...` (hex, up to 32) logs `PORT_HOOK` with
+the registers and the dwords at eax, esi and `PORT_HOOK_MEM=<va>` each time
+the listed guest instructions run. Hooks change the JIT cache key, so the
+first hooked start compiles everything again.
+
+`PORT_WATCH_COMM` also prints the link's receive ring and expected seqs.
 
 ## Remember me (2026-12-07)
 

@@ -17,8 +17,12 @@ use std::net::Ipv4Addr;
 pub const GQWK: Tag = Tag::new(b"gqwk");
 /// Create a game in GPS mode (`gcre` + 0xD00FE, 0x008830B0).
 pub const GPSC: Tag = Tag::new(b"gpsc");
-/// Leave the current game (`SET=0 FORCE=1` seen when quitting Freeburn).
+/// Leave the current game (`SET=0 FORCE=1` seen when quitting Freeburn);
+/// sent by the session host.
 pub const GDEL: Tag = Tag::new(b"gdel");
+/// Leave the current game; sent by a player who is not the session host,
+/// same body as `gdel`.
+pub const GLEA: Tag = Tag::new(b"glea");
 /// Matchmaking search; `CANCEL=1` stops one (seen after leaving a game).
 pub const GSEA: Tag = Tag::new(b"gsea");
 /// Change the game; the session host kicks a player with it (`KICK=`).
@@ -107,38 +111,43 @@ impl GpscRequest {
 
     pub fn parse(packet: &Packet, limits: &FieldLimits) -> Result<Self, MessageError> {
         let fields = request_fields(packet, Self::FIELDS, limits)?;
-        let text = |key: &'static str, max: usize| -> Result<Vec<u8>, MessageError> {
-            let value = fields.get(key).unwrap_or_default();
-            if value.len() > max || !value.iter().all(u8::is_ascii_graphic) {
-                return Err(MessageError::BadField(key));
-            }
-            Ok(value.to_vec())
-        };
-        // Lengths: what the game's record keeps (NAME 0x24, PARAMS 0x104 with
-        // the terminator, 0x00885380).
-        let name = text("NAME", 0x23)?;
-        let size = |key: &'static str| -> Result<u8, MessageError> {
-            let value = optional_number(&fields, key)?.ok_or(MessageError::MissingField(key))?;
-            u8::try_from(value).map_err(|_| MessageError::BadField(key))
-        };
-        flag(&fields, "FORCE_LEAVE")?;
-        let settings = GameSettings {
-            name: String::from_utf8(name).expect("ASCII"),
-            params: text("PARAMS", 0x103)?,
-            min_size: size("MINSIZE")?,
-            max_size: size("MAXSIZE")?,
-            custom_flags: optional_number(&fields, "CUSTFLAGS")?.unwrap_or(0),
-            system_flags: optional_number(&fields, "SYSFLAGS")?.unwrap_or(0),
-            private: flag(&fields, "PRIV")?,
-            seed: optional_number(&fields, "SEED")?.unwrap_or(0),
-            password: text("PASS", 32)?,
-        };
         Ok(Self {
-            settings,
-            user_params: text("USERPARAMS", MAX_GQWK_VALUE_LEN)?,
+            settings: game_settings(&fields)?,
+            user_params: graphic_text(&fields, "USERPARAMS", MAX_GQWK_VALUE_LEN)?,
             user_flags: optional_number(&fields, "USERFLAGS")?.unwrap_or(0),
         })
     }
+}
+
+/// Printable ASCII without spaces, at most `max` bytes; empty when absent.
+fn graphic_text(fields: &Fields, key: &'static str, max: usize) -> Result<Vec<u8>, MessageError> {
+    let value = fields.get(key).unwrap_or_default();
+    if value.len() > max || !value.iter().all(u8::is_ascii_graphic) {
+        return Err(MessageError::BadField(key));
+    }
+    Ok(value.to_vec())
+}
+
+/// The game settings `gpsc` and the settings form of `gset` both carry.
+/// Lengths: what the game's record keeps (NAME 0x24, PARAMS 0x104 with the
+/// terminator, 0x00885380).
+fn game_settings(fields: &Fields) -> Result<GameSettings, MessageError> {
+    let size = |key: &'static str| -> Result<u8, MessageError> {
+        let value = optional_number(fields, key)?.ok_or(MessageError::MissingField(key))?;
+        u8::try_from(value).map_err(|_| MessageError::BadField(key))
+    };
+    flag(fields, "FORCE_LEAVE")?;
+    Ok(GameSettings {
+        name: String::from_utf8(graphic_text(fields, "NAME", 0x23)?).expect("ASCII"),
+        params: graphic_text(fields, "PARAMS", 0x103)?,
+        min_size: size("MINSIZE")?,
+        max_size: size("MAXSIZE")?,
+        custom_flags: optional_number(fields, "CUSTFLAGS")?.unwrap_or(0),
+        system_flags: optional_number(fields, "SYSFLAGS")?.unwrap_or(0),
+        private: flag(fields, "PRIV")?,
+        seed: optional_number(fields, "SEED")?.unwrap_or(0),
+        password: graphic_text(fields, "PASS", 32)?,
+    })
 }
 
 /// The server's own participant in every game (see `crate::games`): listed
@@ -243,8 +252,8 @@ fn flag(fields: &Fields, key: &'static str) -> Result<bool, MessageError> {
     }
 }
 
-/// `gdel`: leave (as host: close) the current game. Captured body:
-/// `SET=0 FORCE=1`. The server leaves the player out of their game either
+/// `gdel` (session host) or `glea` (other players): leave the current
+/// game. Captured body of both: `SET=0 FORCE=1`. The server leaves the player out of their game either
 /// way; the fields only have to be 0 or 1.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GdelRequest;
@@ -281,8 +290,7 @@ impl GseaCancel {
 /// `gset` with `KICK`: the session host removes a player. Captured body:
 /// `KICK=bot1 KICK_REASON=3 KICK_SET=0`, sent about 9 s after the bot
 /// joined without answering the game's peer connection requests (so 3 is
-/// probably "did not connect"). Other `gset` forms (game settings) have not
-/// been seen and are refused.
+/// probably "did not connect"). The other form is [`GsetSettings`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GsetKick {
     /// Persona of the player to remove.
@@ -302,9 +310,74 @@ impl GsetKick {
     }
 }
 
+/// `gset` without `KICK`: the session host changes the game's settings.
+/// Captured when the host pressed the button to leave a two-player Freeburn
+/// game (PARAMS went from `,,,d800b87` to `,,,d900b87`): `NAME=rat PASS=
+/// PARAMS=,,,d900b87 MINSIZE=2 MAXSIZE=9 CUSTFLAGS=413345024 SYSFLAGS=64
+/// ROOM=0 IDENT=6 SESS=@brobot6-rat-6b172b80 PRIV=0 SEED=0 FORCE_LEAVE=1`.
+/// The game waits for a zero reply before it goes on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GsetSettings {
+    /// The game being changed (`IDENT`).
+    pub game_id: u32,
+    pub settings: GameSettings,
+}
+
+impl GsetSettings {
+    const FIELDS: &'static [&'static str] = &[
+        "NAME", "PASS", "PARAMS", "MINSIZE", "MAXSIZE", "CUSTFLAGS", "SYSFLAGS", "ROOM", "IDENT", "SESS", "PRIV", "SEED",
+        "FORCE_LEAVE",
+    ];
+
+    pub fn parse(packet: &Packet, limits: &FieldLimits) -> Result<Self, MessageError> {
+        let fields = request_fields(packet, Self::FIELDS, limits)?;
+        let game_id = optional_number(&fields, "IDENT")?.ok_or(MessageError::MissingField("IDENT"))?;
+        if optional_number(&fields, "ROOM")?.unwrap_or(0) != 0 {
+            return Err(MessageError::BadField("ROOM"));
+        }
+        // SESS names the session (`@brobot<id>-<host>-<hex>`); only checked for form.
+        graphic_text(&fields, "SESS", 0x3f)?;
+        Ok(Self { game_id, settings: game_settings(&fields)? })
+    }
+}
+
+/// The two `gset` forms.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GsetRequest {
+    Kick(GsetKick),
+    Settings(GsetSettings),
+}
+
+impl GsetRequest {
+    pub fn parse(packet: &Packet, limits: &FieldLimits) -> Result<Self, MessageError> {
+        if Fields::parse(&packet.body, limits)?.get("KICK").is_some() {
+            GsetKick::parse(packet, limits).map(Self::Kick)
+        } else {
+            GsetSettings::parse(packet, limits).map(Self::Settings)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const CAPTURED_SETTINGS: &[u8] = b"NAME=rat\nPASS=\nPARAMS=,,,d900b87\nMINSIZE=2\nMAXSIZE=9\nCUSTFLAGS=413345024\nSYSFLAGS=64\nROOM=0\nIDENT=6\nSESS=@brobot6-rat-6b172b80\nPRIV=0\nSEED=0\nFORCE_LEAVE=1\n\0";
+
+    #[test]
+    fn parses_captured_settings_change() {
+        let packet = Packet::new(GSET, Tag::ZERO, CAPTURED_SETTINGS.to_vec());
+        let GsetRequest::Settings(change) = GsetRequest::parse(&packet, &FieldLimits::default()).unwrap() else {
+            panic!("settings form expected");
+        };
+        assert_eq!(change.game_id, 6);
+        assert_eq!(change.settings.params, b",,,d900b87");
+        assert_eq!((change.settings.min_size, change.settings.max_size, change.settings.custom_flags), (2, 9, 413345024));
+        let kick = Packet::new(GSET, Tag::ZERO, b"KICK=bot1\nKICK_REASON=3\nKICK_SET=0\n\0".to_vec());
+        assert!(matches!(GsetRequest::parse(&kick, &FieldLimits::default()).unwrap(), GsetRequest::Kick(_)));
+        let other_room = Packet::new(GSET, Tag::ZERO, b"NAME=a\nMINSIZE=2\nMAXSIZE=9\nROOM=1\nIDENT=6\n\0".to_vec());
+        assert!(GsetRequest::parse(&other_room, &FieldLimits::default()).is_err());
+    }
 
     #[test]
     fn parses_captured_kick() {

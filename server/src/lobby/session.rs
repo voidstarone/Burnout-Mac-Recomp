@@ -21,7 +21,7 @@ use crate::throttle::LoginThrottle;
 use std::net::IpAddr;
 use std::sync::Arc;
 use super::fields::FieldLimits;
-use super::game_messages::{codes, game_reply, GamePush, GdelRequest, GpscRequest, GqwkRequest, GseaCancel, GsetKick, ServerSeat, GDEL, GPSC, GQWK, GSEA, GSET};
+use super::game_messages::{codes, game_reply, GamePush, GdelRequest, GpscRequest, GqwkRequest, GseaCancel, GsetKick, GsetRequest, GsetSettings, ServerSeat, GDEL, GPSC, GQWK, GLEA, GSEA, GSET};
 use super::mailboxes::{Mailbox, Mailboxes};
 use crate::games::{GameDirectory, GameError, GameView, Player};
 use crate::relay::{virtual_address, Relay, Ticket};
@@ -291,7 +291,7 @@ impl<E: Entropy> LobbySession<E> {
                 let code = match error {
                     GameError::NotFound => codes::NOT_FOUND,
                     GameError::AlreadyInGame => codes::IN_GAME,
-                    GameError::BadSettings => codes::INVALID,
+                    GameError::BadSettings | GameError::NotHost => codes::INVALID,
                 };
                 vec![game_reply(command, code)]
             }
@@ -315,7 +315,7 @@ impl<E: Entropy> LobbySession<E> {
         }
     }
 
-    /// `gdel`: leave the current game; the players who stay are told.
+    /// `gdel`/`glea`: leave the current game; the players who stay are told.
     fn leave(&self, packet: &Packet) -> Result<Vec<Packet>, Rejection> {
         let reject = |reason: &dyn std::fmt::Display| Rejection::new(packet.command, reason);
         GdelRequest::parse(packet, &self.limits).map_err(|e| reject(&e))?;
@@ -324,42 +324,69 @@ impl<E: Entropy> LobbySession<E> {
         // The game counts itself out only when its own record names no game
         // (`+who` without `G`); the reply alone leaves it waiting.
         let out = WhoPush { user_id: account.id.get(), persona: account.name.as_str().to_owned(), game: None };
-        Ok(vec![game_reply(GDEL, super::packet::Tag::ZERO), out.to_packet()])
+        Ok(vec![game_reply(packet.command, super::packet::Tag::ZERO), out.to_packet()])
+    }
+
+    /// `gset`: the session host changes the game, either kicking a player
+    /// (`KICK=`) or replacing its settings. Anything refused is answered
+    /// `invp`, not with a closed connection: closing it would throw the host
+    /// out of their own game.
+    fn game_set(&self, packet: &Packet) -> Result<Vec<Packet>, Rejection> {
+        let reject = |reason: &dyn std::fmt::Display| Rejection::new(packet.command, reason);
+        let account = self.logged_in.as_ref().ok_or_else(|| reject(&"not logged in"))?;
+        let outcome = match GsetRequest::parse(packet, &self.limits) {
+            Ok(GsetRequest::Kick(kick)) => self.kick(account.id, kick),
+            Ok(GsetRequest::Settings(change)) => self.change_settings(account.id, change),
+            Err(e) => Err(e.to_string()),
+        };
+        Ok(vec![match outcome {
+            Ok(()) => game_reply(GSET, super::packet::Tag::ZERO),
+            Err(why) => {
+                eprintln!("gset from user {} refused: {why}", account.id);
+                game_reply(GSET, codes::INVALID)
+            }
+        }])
+    }
+
+    /// The settings form of `gset`: everyone in the game, the host
+    /// included, gets the changed game.
+    fn change_settings(&self, host: crate::accounts::UserId, change: GsetSettings) -> Result<(), String> {
+        let game = self.services.games.game_of(host).ok_or("not in a game")?;
+        if game.id.get() != change.game_id {
+            return Err(format!("not in game {}", change.game_id));
+        }
+        let game = self.services.games.change_settings(host, game.id, change.settings).map_err(|e| e.to_string())?;
+        eprintln!("game {}: user {} changed the settings", game.id, host);
+        let push = GamePush { game: &game, server: &self.services.server_seat }.to_packet();
+        for player in &game.players {
+            if !self.services.mailboxes.post(player.user_id, push.clone()) {
+                eprintln!("game {}: update for user {} not delivered", game.id, player.user_id);
+            }
+        }
+        Ok(())
     }
 
     /// `gset KICK=<persona>`: the session host removes a player. The others
     /// get the game without them; the kicked player gets a `+who` with no
-    /// game. A kick from anyone but the host, of someone not in the game, or
-    /// another `gset` form is answered `invp`, not with a closed connection:
-    /// closing it would throw the host out of their own game.
-    fn kick(&self, packet: &Packet) -> Result<Vec<Packet>, Rejection> {
-        let reject = |reason: &dyn std::fmt::Display| Rejection::new(packet.command, reason);
-        let account = self.logged_in.as_ref().ok_or_else(|| reject(&"not logged in"))?;
-        let refused = |why: &str| {
-            eprintln!("gset from user {} refused: {why}", account.id);
-            Ok(vec![game_reply(GSET, codes::INVALID)])
-        };
-        let kick = match GsetKick::parse(packet, &self.limits) {
-            Ok(kick) => kick,
-            Err(e) => return refused(&e.to_string()),
-        };
-        let Some(game) = self.services.games.game_of(account.id) else { return refused("not in a game") };
-        if game.session_host().user_id != account.id {
-            return refused("not the session host");
+    /// game.
+    fn kick(&self, host: crate::accounts::UserId, kick: GsetKick) -> Result<(), String> {
+        let Some(game) = self.services.games.game_of(host) else { return Err("not in a game".into()) };
+        if game.session_host().user_id != host {
+            return Err("not the session host".into());
         }
         let Some(target) = game.players.iter().find(|p| p.persona.as_bytes() == kick.persona.as_slice()) else {
-            return refused("no such player in the game");
+            return Err("no such player in the game".into());
         };
-        if target.user_id == account.id {
-            return refused("cannot kick oneself");
+        if target.user_id == host {
+            return Err("cannot kick oneself".into());
         }
-        eprintln!("game {}: user {} kicked user {} (reason {})", game.id, account.id, target.user_id, kick.reason);
+        eprintln!("game {}: user {} kicked user {} (reason {})", game.id, host, target.user_id, kick.reason);
         let left = WhoPush { user_id: target.user_id.get(), persona: target.persona.clone(), game: None };
         if !self.services.mailboxes.post(target.user_id, left.to_packet()) {
             eprintln!("game {}: kick notice for user {} not delivered", game.id, target.user_id);
         }
         self.leave_game(target.user_id);
-        Ok(vec![game_reply(GSET, super::packet::Tag::ZERO)])
+        Ok(())
     }
 
     /// `gqwk`: join an open game, or `nfnd` so the game creates one.
@@ -486,13 +513,13 @@ impl<E: Entropy> Responder for LobbySession<E> {
             }
             GQWK => self.quick_match(packet),
             GPSC => self.create_game(packet),
-            GDEL => self.leave(packet),
+            GDEL | GLEA => self.leave(packet),
             GSEA if self.persona.is_none() => Err(reject(&"no persona picked")),
             GSEA => {
                 GseaCancel::parse(packet, &self.limits).map_err(|e| reject(&e))?;
                 Ok(vec![game_reply(GSEA, super::packet::Tag::ZERO)])
             }
-            GSET => self.kick(packet),
+            GSET => self.game_set(packet),
             USLD => self.load_settings(packet),
             USSV => self.save_settings(packet),
             _ => Err(reject(&"unknown command")),
@@ -530,7 +557,7 @@ mod tests {
     use crate::lobby::packet::Tag;
     use crate::accounts::MemoryAccounts;
     use crate::lobby::messages::{ACCT, WHO};
-    use crate::lobby::game_messages::{GSET, MGM};
+    use crate::lobby::game_messages::{GLEA, GSET, MGM};
     use crate::throttle::{SystemClock, ThrottlePolicy};
     use crate::random::FixedEntropy;
 
@@ -695,8 +722,9 @@ mod tests {
         let update = alpha.pushes();
         assert_eq!(update.len(), 1, "the creator is told");
         assert!(update[0].body.windows(8).any(|w| w == b"COUNT=3\n"), "server seat and two players");
-        let replies = bravo.respond(&game_command(GDEL, b"SET=0\nFORCE=1\n\0")).unwrap();
-        assert_eq!((replies[0].command, replies[0].code), (GDEL, Tag::ZERO));
+        // A player who is not the host leaves with `glea` (the host with `gdel`).
+        let replies = bravo.respond(&game_command(GLEA, b"SET=0\nFORCE=1\n\0")).unwrap();
+        assert_eq!((replies[0].command, replies[0].code), (GLEA, Tag::ZERO));
         assert_eq!(replies[1].command, WHO, "the leaver's own record follows the reply");
         assert!(!replies[1].body.windows(2).any(|w| w == b"G="), "and names no game");
         let update = alpha.pushes();
@@ -736,6 +764,38 @@ mod tests {
         for stays in [&mut alpha, &mut bravo] {
             let update = stays.pushes();
             assert!(update[0].body.windows(8).any(|w| w == b"COUNT=3\n"), "server seat and two players remain");
+        }
+    }
+
+    #[test]
+    fn host_changes_settings_and_everyone_is_told() {
+        let accounts: Arc<dyn AccountStore> = Arc::new(MemoryAccounts::new(FixedEntropy(1)));
+        for name in ["Alpha", "Bravo"] {
+            handshaken(accounts.clone()).respond(&acct(name, b"hunter2")).unwrap();
+        }
+        let shared = services(accounts);
+        let mut alpha = playing(&shared, "Alpha");
+        let mut bravo = playing(&shared, "Bravo");
+        alpha.respond(&game_command(GPSC, GPSC_BODY)).unwrap();
+        bravo.respond(&game_command(GQWK, GQWK_BODY)).unwrap();
+        alpha.pushes();
+        bravo.pushes();
+        // As captured when the host pressed the button to leave.
+        let change = |ident: u32| {
+            format!("NAME=a\nPASS=\nPARAMS=,,,d900b87\nMINSIZE=2\nMAXSIZE=9\nCUSTFLAGS=1\nSYSFLAGS=64\nROOM=0\nIDENT={ident}\nSESS=@brobot{ident}-a-6b172b80\nPRIV=0\nSEED=0\nFORCE_LEAVE=1\n\0")
+        };
+
+        let refused = bravo.respond(&game_command(GSET, change(1).as_bytes())).unwrap();
+        assert_eq!(refused[0].code, codes::INVALID, "only the host changes settings");
+        let refused = alpha.respond(&game_command(GSET, change(2).as_bytes())).unwrap();
+        assert_eq!(refused[0].code, codes::INVALID, "only the host's own game");
+
+        let replies = alpha.respond(&game_command(GSET, change(1).as_bytes())).unwrap();
+        assert_eq!((replies[0].command, replies[0].code), (GSET, Tag::ZERO));
+        for player in [&mut alpha, &mut bravo] {
+            let update = player.pushes();
+            assert_eq!(update[0].command, MGM);
+            assert!(update[0].body.windows(16).any(|w| w == b"PARAMS=,,,d900b8"), "new settings pushed");
         }
     }
 
