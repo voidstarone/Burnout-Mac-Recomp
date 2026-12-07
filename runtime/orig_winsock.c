@@ -358,25 +358,36 @@ int port_set_guest_event(uint32_t scratch_teb, uint32_t handle);
 #define WSA_IO_PENDING_ 997u
 #define WSA_IO_INCOMPLETE_ 996u
 #define WSA_OPERATION_ABORTED_ 995u
-typedef struct { int used; uint32_t sock; int fd; uint32_t bufs, nbufs, flags_va, from, fromlen, ovl, event; } Pending;
+/* The WSABUF array is copied when the receive starts, as Windows does: the
+ * game builds it in the calling function's stack frame (DirtySock's
+ * 0x0086E810), which is reused long before the datagram arrives. Reading it
+ * at completion time sent every later packet to a stale address (stack
+ * corruption) and left the socket's buffer holding an old packet.
+ * lpFrom/lpFromlen must stay valid until completion (Windows requires it);
+ * lpFlags is only written at once, later flags go to WSAGetOverlappedResult. */
+typedef struct { uint32_t len, buf; } GuestWsaBuf;
+typedef struct { int used; uint32_t sock; int fd; GuestWsaBuf bufs[16]; uint32_t nbufs, from, fromlen, ovl, event; } Pending;
 static Pending g_pending[64];
 static pthread_mutex_t g_pending_lock = PTHREAD_MUTEX_INITIALIZER;
 static int g_wake[2] = { -1, -1 };
 static uint32_t g_completion_teb;
 
-static int gather(uint32_t bufs, uint32_t count, struct iovec *iov) {
-    for (uint32_t i = 0; i < count; i++) {                  /* WSABUF { ULONG len; CHAR *buf; } */
-        uint32_t len, buf; memcpy(&len, G(bufs + i * 8), 4); memcpy(&buf, G(bufs + i * 8 + 4), 4);
-        iov[i].iov_base = G(buf); iov[i].iov_len = len;
-    }
-    return 0;
+/* Copies the guest's WSABUF { ULONG len; CHAR *buf; } array. */
+static void copy_wsabufs(uint32_t bufs, uint32_t count, GuestWsaBuf *out) {
+    for (uint32_t i = 0; i < count; i++) { memcpy(&out[i].len, G(bufs + i * 8), 4); memcpy(&out[i].buf, G(bufs + i * 8 + 4), 4); }
 }
+static void to_iovec(const GuestWsaBuf *bufs, uint32_t count, struct iovec *iov) {
+    for (uint32_t i = 0; i < count; i++) { iov[i].iov_base = G(bufs[i].buf); iov[i].iov_len = bufs[i].len; }
+}
+/* The JIT's return-slot watch (PORT_WATCH_RET, jit/src/watch.rs); weak so
+ * builds without the JIT still link. */
+extern void ub_jit_watch_check(const char *tag) __attribute__((weak));
 /* Stores the outcome of an overlapped receive and signals its event. */
 static void complete(Pending *p, uint32_t status, uint32_t bytes, const struct sockaddr_in *from) {
     if (from && p->from) addr_out(p->from, p->fromlen, from);
-    if (p->flags_va) { uint32_t zero = 0; memcpy(G(p->flags_va), &zero, 4); }
     memcpy(G(p->ovl + 4), &bytes, 4);
     memcpy(G(p->ovl), &status, 4);
+    if (ub_jit_watch_check) ub_jit_watch_check("overlapped receive completion");
     if (p->event) port_set_guest_event(g_completion_teb, p->event);
     p->used = 0;
 }
@@ -396,7 +407,7 @@ static void *completion_thread(void *unused) {
         for (int k = 1; k < count; k++) {
             Pending *p = &g_pending[index[k]];
             if (!p->used || p->fd != fds[k].fd || !fds[k].revents) continue;
-            struct iovec iov[16]; gather(p->bufs, p->nbufs, iov);
+            struct iovec iov[16]; to_iovec(p->bufs, p->nbufs, iov);
             struct sockaddr_in sa; memset(&sa, 0, sizeof sa);
             struct msghdr msg; memset(&msg, 0, sizeof msg);
             msg.msg_iov = iov; msg.msg_iovlen = p->nbufs; msg.msg_name = &sa; msg.msg_namelen = sizeof sa;
@@ -434,7 +445,8 @@ static int wsa_recv_common(const uint32_t *a, uint32_t *r, uint32_t from, uint32
     if (fd < 0) FAIL(WSAENOTSOCK_);
     if (completion) { fprintf(stderr, "PORT_NET socket completion routines (APC) are not provided\n"); return GM_UNSUPPORTED; }
     if (!GA(1) || !GA(2) || GA(2) > 16 || !GA(4) || (!GA(3) && !overlapped)) FAIL(WSAEFAULT_);
-    struct iovec iov[16]; gather(GA(1), GA(2), iov);
+    GuestWsaBuf bufs[16]; copy_wsabufs(GA(1), GA(2), bufs);
+    struct iovec iov[16]; to_iovec(bufs, GA(2), iov);
     uint32_t wflags; memcpy(&wflags, G(GA(4)), 4);
     int flags;
     if (io_flags(wflags, &flags)) FAIL(WSAEOPNOTSUPP_);
@@ -453,7 +465,7 @@ static int wsa_recv_common(const uint32_t *a, uint32_t *r, uint32_t from, uint32
             Pending *p = NULL;
             for (int i = 0; i < 64 && !p; i++) if (!g_pending[i].used) p = &g_pending[i];
             if (p) {
-                p->used = 1; p->sock = GA(0); p->fd = fd; p->bufs = GA(1); p->nbufs = GA(2); p->flags_va = GA(4);
+                p->used = 1; p->sock = GA(0); p->fd = fd; memcpy(p->bufs, bufs, sizeof bufs); p->nbufs = GA(2);
                 p->from = from; p->fromlen = fromlen; p->ovl = overlapped; p->event = event;
                 uint32_t pending = STATUS_PENDING_, zero = 0;
                 memcpy(G(overlapped), &pending, 4); memcpy(G(overlapped + 4), &zero, 4);
