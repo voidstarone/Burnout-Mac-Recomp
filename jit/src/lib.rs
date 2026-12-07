@@ -386,12 +386,16 @@ pub unsafe extern "C" fn ub_jit_init(
     hook_count: u32,
 ) -> i32 {
     let eng = engine();
+    let mut sorted_overrides: Vec<u32> = Vec::new();
     if !override_vas.is_null() && override_count > 0 {
         let mut set = eng.override_vas.write().unwrap();
         let slice = core::slice::from_raw_parts(override_vas, override_count as usize);
         for &va in slice {
-            set.insert(va);
+            if set.insert(va) {
+                sorted_overrides.push(va);
+            }
         }
+        sorted_overrides.sort_unstable();
     }
     let mut sorted_hooks: Vec<u32> = Vec::new();
     if !hook_vas.is_null() && hook_count > 0 {
@@ -421,14 +425,27 @@ pub unsafe extern "C" fn ub_jit_init(
     let fp_len = (exe_size as usize).min(4 * 1024 * 1024);
     let fp_slice = core::slice::from_raw_parts(exe_ptr, fp_len);
     let base_digest = sha256::sha256(fp_slice);
-    let sha16 = if sorted_hooks.is_empty() {
+    // Hooks and overrides change what is compiled (an override is never a
+    // cached main_table entry), so both are part of the cache key.
+    let helper_only = lower_fp::sse_int_helper_only();
+    let sha16 = if sorted_hooks.is_empty() && sorted_overrides.is_empty() && !helper_only {
         sha256::hex16(&base_digest)
     } else {
-        let mut combined = Vec::with_capacity(32 + 2 + sorted_hooks.len() * 4);
+        let mut combined =
+            Vec::with_capacity(32 + 4 + (sorted_hooks.len() + sorted_overrides.len()) * 4);
         combined.extend_from_slice(&base_digest);
         combined.extend_from_slice(b"|H");
         for va in &sorted_hooks {
             combined.extend_from_slice(&va.to_le_bytes());
+        }
+        if helper_only {
+            combined.extend_from_slice(b"|S");
+        }
+        if !sorted_overrides.is_empty() {
+            combined.extend_from_slice(b"|O");
+            for va in &sorted_overrides {
+                combined.extend_from_slice(&va.to_le_bytes());
+            }
         }
         sha256::hex16(&sha256::sha256(&combined))
     };

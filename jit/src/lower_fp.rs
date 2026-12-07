@@ -586,6 +586,9 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         if tests::HELPER_ONLY.load(std::sync::atomic::Ordering::Relaxed) {
             return false;
         }
+        if sse_int_helper_only() {
+            return false;
+        }
         let op0_xmm = if ins.op0_kind() == OpKind::Register { xmm_index(ins.op0_register()) } else { None };
         let src_ok = ins.op_count() >= 2
             && match ins.op1_kind() {
@@ -1550,6 +1553,14 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         self.call_mmx_or_sse(HelperId::SseOp, tag, ea, sync_gpr, read_gpr);
         Ok(true)
     }
+}
+
+/// PORT_JIT_SSE2_HELPER=1 sends the SSE2 integer instructions through the
+/// `tm_jit_sse_op` helper instead of inline vector code (for A/B checks).
+/// It is part of the disk-cache key, so the two kinds of code never mix.
+pub fn sse_int_helper_only() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PORT_JIT_SSE2_HELPER").map_or(false, |v| v == "1"))
 }
 
 #[cfg(test)]
