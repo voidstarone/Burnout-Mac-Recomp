@@ -26,10 +26,13 @@ the original behaviour stays available. The game files are not modified.
                       With PORT_SIM_HZ=120 it loads 1/120 (the game's own
                       constant at 0x00A5B910) instead.
 
-  own-dlc-car-packs   The paid DLC cars (store packs 23..37) are owned from
-                      the start; see runtime/port_dlc.h.
-                      Runtime switch: PORT_DLC_CARS=0 restores the game's own
-                      ownership.
+  own-dlc-car-packs   The paid DLC cars (store packs 23..37: Legendary, Toy
+  dlc-cars-on-licence and Boost Special cars) are owned once the profile holds
+                      the Burnout License, and from then on; see
+                      runtime/port_dlc.h. dlc-cars-on-licence makes the game
+                      award them right after the rank-up.
+                      Runtime switch: PORT_DLC_CARS=always owns them from the
+                      start, PORT_DLC_CARS=0 restores the game's own ownership.
 
 Usage: tools/port_patches.py <generated lift dir>
 """
@@ -78,13 +81,20 @@ PATCHES = [
      '      } }\n'),
     # own-dlc-car-packs: the owned byte per store pack lives at 0x0100EFB4;
     # packs 23..37 are the 15 paid DLC cars (runtime/port_dlc.h). EA's store
-    # is gone, so the port marks them owned at the entry of the grant routine
-    # 0x0050C280, which then awards the cars itself. Listed after
-    # grant-added-vehicles so it runs first (each patch goes in at the top,
-    # and re-applying grant-added-vehicles strips both before this one is
-    # added again). PORT_DLC_CARS=0 turns it off.
+    # is gone, so once the profile (stack argument) holds the Burnout License
+    # the port marks them owned at the entry of the grant routine 0x0050C280,
+    # which then awards the cars itself. Listed after grant-added-vehicles so
+    # it runs first (each patch goes in at the top, and re-applying
+    # grant-added-vehicles strips both before this one is added again).
+    # PORT_DLC_CARS=always owns them from the start, 0 turns it off.
     ('own-dlc-car-packs', 0x0050C280,
-     '    { extern void port_dlc_own_car_packs(void); port_dlc_own_car_packs(); }   /* port patch own-dlc-car-packs (tools/port_patches.py) */\n'),
+     '    { extern void port_dlc_own_car_packs(uint32_t game); port_dlc_own_car_packs(MEM32(g_esp + 4u)); }   /* port patch own-dlc-car-packs (tools/port_patches.py) */\n'),
+    # dlc-cars-on-licence: the rank-up routine 0x005085C0 stores the new
+    # licence rank (game+0x210) and calls 0x0050BE90 with the game in ESI. On
+    # reaching the Burnout License the port bumps the entitlement counter
+    # 0x0100F010, so the game's next update runs 0x0050C280 (above).
+    ('dlc-cars-on-licence', 0x0050BE90,
+     '    { extern void port_dlc_licence_changed(uint32_t game); port_dlc_licence_changed(g_esi); }   /* port patch dlc-cars-on-licence (tools/port_patches.py) */\n'),
     # added-vehicles-no-pack: 0x006FC030(ecx = vehicle list entry) returns the
     # store pack a car belongs to (index into 0x0100EFB4); every Paradise car
     # that is not one of 15 listed DLC cars maps to 0x16 ("Time Savers"), and

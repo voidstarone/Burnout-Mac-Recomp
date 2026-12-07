@@ -1265,6 +1265,7 @@ static const uint32_t g_ub_override_vas[] = {
     0x005E9980u, /* skip-online-login */
     0x005D2490u, /* skip-online-error (when called from 0x005EC101) */
     0x0050C280u, /* grant-added-vehicles, own-dlc-car-packs */
+    0x0050BE90u, /* dlc-cars-on-licence (after a licence rank-up) */
     0x006FC030u, /* added-vehicles-no-pack */
     PWC_OPEN_VA, /* webcam: open the platform camera (runtime/port_webcam.h) */
     PWC_GET_FRAME_VA, /* webcam: copy the newest camera frame */
@@ -1386,7 +1387,7 @@ int ub_jit_try_host(uint32_t va, uint32_t expected_ret, uint32_t *next_va, int *
         return 1;
     }
     if (va == 0x0050C280u) {
-        port_dlc_own_car_packs();   /* own-dlc-car-packs */
+        port_dlc_own_car_packs(MEM32(g_esp + 4u));   /* own-dlc-car-packs */
         const uint32_t *ids = NULL;
         int n = port_added_vehicles(&ids);
         if (n > 0) {
@@ -1407,6 +1408,10 @@ int ub_jit_try_host(uint32_t va, uint32_t expected_ret, uint32_t *next_va, int *
             g_esi = saved[4]; g_edi = saved[5]; g_ebp = saved[6]; g_esp = saved[7];
         }
         return 0; /* run original body of 0x0050C280 via unwrapped_table */
+    }
+    if (va == 0x0050BE90u) {
+        port_dlc_licence_changed(g_esi);   /* dlc-cars-on-licence */
+        return 0; /* run original body of 0x0050BE90 */
     }
     if (va == PWC_OPEN_VA || va == PWC_GET_FRAME_VA)
         return port_webcam_hook(va, next_va, abandoned);
@@ -2686,7 +2691,7 @@ static int setup_process(const char *game_root, const char *user_root,
      * XInput, the missing kernel32 semantics). */
     STEP("bridge_contexts", sb_initialize_contexts(user_root));
     { extern void port_prof_init(void); port_prof_init(); }   /* PORT_PROF=<start>:<seconds> */
-    port_dlc_configure();   /* tools/port_patches.py own-dlc-car-packs: PORT_DLC_CARS=0 turns it off */
+    port_dlc_configure();   /* tools/port_patches.py own-dlc-car-packs: PORT_DLC_CARS=licence|always|0 */
     {   /* tools/port_patches.py skip-online-login: no EA login prompt at start-up
          * (EA's servers are gone); PORT_ONLINE_LOGIN=1 or PORT_ONLINE_SERVER shows it again. */
         extern int port_skip_online_login;
