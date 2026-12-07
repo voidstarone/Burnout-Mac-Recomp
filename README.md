@@ -39,7 +39,8 @@ lobby and Freeburn tested with one player; two-player sessions are not tested ye
   brew install meson ninja glslang molten-vk bison mingw-w64 spirv-headers vulkan-headers
   ```
 
-  MoltenVK is not bundled into the app; it is loaded from Homebrew at run time.
+  `make-app.sh` does not bundle MoltenVK; that app loads it from Homebrew at run time.
+  `package-app.sh` (below) copies it into the app.
 
 ## Build
 
@@ -53,6 +54,18 @@ cd Burnout-Mac-Recomp
 ./macos/make-app.sh              # optional: out/macos/BurnoutPR.app (ad-hoc signed)
 ```
 
+### All-in-one app (for your own Macs)
+
+```sh
+./macos/package-app.sh --game "/path/to/Burnout Paradise The Ultimate Box"
+```
+
+Builds `out/macos/Burnout Paradise.app` with your game files, the NLS tables and MoltenVK inside,
+so it runs on a Mac that has no Homebrew, Wine or game folder. Options: `--nls DIR`,
+`--moltenvk DYLIB`, `--out APP`. On the same disk the game files are APFS clones and take no extra
+space; copied to another disk the app is about 3.2 GB. **This app contains EA's copyrighted game
+files: never share it.** Read [Legal](#legal) first.
+
 The DXVK and vkd3d scripts download their sources and apply the patches in `patches/` on the first
 run only. After changing DXVK, delete `<user dir>/dxvk_cache`, or DXVK keeps using shaders it
 generated earlier. After changing vkd3d, bump `kCompilerRevision` in `runtime/d3dx_thunk.cpp`, so
@@ -60,7 +73,8 @@ shaders compiled by the old build are dropped.
 
 ## Play
 
-Open `out/macos/BurnoutPR.app`. On first start it asks for the game folder (the one with
+Open `out/macos/Burnout Paradise.app` (from `package-app.sh`; it needs nothing else) or
+`out/macos/BurnoutPR.app`. On first start the latter it asks for the game folder (the one with
 `BurnoutParadise.exe`) and remembers it. Or run the binary directly:
 
 ```sh
@@ -175,9 +189,35 @@ skipped, not run, and nothing is decrypted. Burnout, Burnout Paradise and Criter
 of Electronic Arts Inc.; this project is not affiliated with Electronic Arts, Criterion Games or
 Valve.
 
+### What you may and may not do, in plain words
+
+Not legal advice. The rules where you live decide; if unsure, ask a lawyer.
+
+**OK:**
+
+- Buy Burnout Paradise: The Ultimate Box on Steam with your own account, install it, and point
+  the build scripts at that install.
+- Build `Burnout Paradise.app` with `package-app.sh` and play it yourself, on Macs you own.
+- Share **this repository** (source code only, no game files), for example as a fork or a pull
+  request. Run `python3 scripts/audit-clean-tree.py` first.
+
+**Not OK:**
+
+- Sending, uploading or posting `Burnout Paradise.app`, a zip or disk image of it, or anything in
+  its `Contents/Resources/game` folder. That is EA's game: sharing it is piracy, even for free,
+  even to a friend who owns the game. Each person builds their own from their own copy.
+- Using game files you did not buy: a friend's install, a download, a cracked copy, the `PROPHET`
+  EXE on some ISOs. Besides being illegal, only the Steam build above works.
+- Putting game files, `out/`, saves or logs in a git commit, an issue or a pull request.
+- Selling the app or anything built from it, or presenting it as made or endorsed by EA or
+  Criterion.
+
+If you would not hand someone the game's install folder, do not hand them the app: it **is** the
+install folder, plus a launcher.
+
 ## License
 
 The code of this project is under the **MIT License** ([LICENSE](LICENSE)). Third-party software the
 build fetches or installs at pinned versions: pcrecomp (MIT; the changes in `patches/` are MIT as
-well), DXVK (zlib), vkd3d (LGPL-2.1), MoltenVK (Apache-2.0, not bundled), Wine (LGPL-2.1, build
+well), DXVK (zlib), vkd3d (LGPL-2.1), MoltenVK (Apache-2.0; bundled only by `package-app.sh`, into an app for your own use), Wine (LGPL-2.1, build
 machine only), Mesa lavapipe (MIT, build machine only), Android NDK/SDK (Apache-2.0). Details: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

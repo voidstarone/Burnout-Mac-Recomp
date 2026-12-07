@@ -19,6 +19,7 @@
 #include <sys/stat.h>
 #include <limits.h>
 #include <unistd.h>
+#include <dlfcn.h>
 
 #include "port_host_api.h"
 #include "port_online.h"
@@ -344,14 +345,19 @@ static void offer_display_modes(NSSize area, CGFloat scale) {
 @end
 
 /* The DXVK d3d9 library ships next to the executable; PORT_DXVK_D3D9 (read by
- * runtime/d3d9_thunk.cpp) overrides it. */
-static void use_bundled_dxvk(const char *argv0) {
-    if (getenv("PORT_DXVK_D3D9")) return;
-    char exe[PATH_MAX], path[PATH_MAX + 32];
+ * runtime/d3d9_thunk.cpp) overrides it. A self-contained app also carries
+ * MoltenVK in Contents/Frameworks: loading it here by full path makes DXVK's
+ * later dlopen("libMoltenVK.dylib") resolve to this copy, not Homebrew's. */
+static void use_bundled_libraries(const char *argv0) {
+    char exe[PATH_MAX], path[PATH_MAX + 64];
     if (!realpath(argv0, exe)) return;
     char *slash = strrchr(exe, '/');
     if (!slash) return;
     *slash = 0;
+    snprintf(path, sizeof path, "%s/../Frameworks/libMoltenVK.dylib", exe);
+    if (access(path, R_OK) == 0 && !dlopen(path, RTLD_NOW | RTLD_GLOBAL))
+        fprintf(stderr, "PORT_NOTE bundled MoltenVK did not load: %s\n", dlerror());
+    if (getenv("PORT_DXVK_D3D9")) return;
     snprintf(path, sizeof path, "%s/libdxvk_d3d9.dylib", exe);
     if (access(path, R_OK) == 0) setenv("PORT_DXVK_D3D9", path, 1);
 }
@@ -366,8 +372,13 @@ static BOOL is_game_folder(NSString *dir) {
            [fm fileExistsAtPath:[dir stringByAppendingPathComponent:@"BurnoutPR.exe"]];
 }
 
-/* The folder chosen last time, or a folder picker. nil if the user cancels. */
+/* The game files inside the app (Contents/Resources/game, put there by
+ * macos/package-app.sh), else the folder chosen last time, else a folder
+ * picker. nil if the user cancels. */
 static NSString *choose_game_folder(void) {
+    NSString *bundled = [[NSBundle mainBundle].resourcePath stringByAppendingPathComponent:@"game"];
+    if (is_game_folder(bundled)) return bundled;
+
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
     NSString *saved = [defaults stringForKey:kGameFolderKey];
     if (is_game_folder(saved)) return saved;
@@ -528,7 +539,7 @@ int main(int argc, char **argv) {
         mkdir(shader_cache, 0755);
         setenv("DXVK_SHADER_CACHE_PATH", shader_cache, 0);
     }
-    use_bundled_dxvk(argv[0]);
+    use_bundled_libraries(argv[0]);
     start_online_tunnel();
 
     @autoreleasepool {
