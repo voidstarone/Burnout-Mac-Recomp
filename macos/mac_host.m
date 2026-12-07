@@ -23,6 +23,7 @@
 #include "port_host_api.h"
 #include "port_online.h"
 #include "mac_tunnel.h"
+#include "mac_gamepad.h"
 #import "mac_game_window.h"
 
 /* --- image entry points (linked into the same binary) ------------------- */
@@ -280,6 +281,7 @@ static void offer_display_modes(NSScreen *screen) {
 @property(copy) NSString *nlsPath;
 @property(assign) BOOL skipIntro;
 @property(assign) int fullScreen;        /* 1 / 0 from the command line, -1: as last time */
+@property(assign) unsigned padSlot;      /* --pad: which controller this copy reads, 0 = none */
 @end
 @implementation AppDelegate
 - (void)applicationDidFinishLaunching:(NSNotification *)note {
@@ -313,6 +315,7 @@ static void offer_display_modes(NSScreen *screen) {
     pthread_create(&th, &attr, game_thread, &args);
     pthread_attr_destroy(&attr);
     if (self.skipIntro) autopilot_start();
+    mac_gamepad_start(self.padSlot);
 }
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)app {
     return YES;
@@ -436,9 +439,20 @@ static void log_to_file_without_terminal(const char *user) {
     if (freopen(path, "w", stderr)) setvbuf(stderr, NULL, _IOLBF, 0);
 }
 
+/* --pad: "off" or 1..8 (the n-th controller connected). */
+static int parse_pad_slot(const char *text, unsigned *slot) {
+    if (!strcmp(text, "off")) { *slot = 0; return 1; }
+    char *end = NULL;
+    long n = strtol(text, &end, 10);
+    if (end == text || *end || n < 1 || n > 8) return 0;
+    *slot = (unsigned)n;
+    return 1;
+}
+
 int main(int argc, char **argv) {
     const char *game = NULL, *user = NULL, *nls = NULL;
     int skip_intro = 0, full_screen = -1;
+    unsigned pad_slot = 1;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--game") && i + 1 < argc) game = argv[++i];
         else if (!strcmp(argv[i], "--user") && i + 1 < argc) user = argv[++i];
@@ -447,8 +461,9 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--fullscreen")) full_screen = 1;
         else if (!strcmp(argv[i], "--windowed")) full_screen = 0;
         else if (!strcmp(argv[i], "--online-server") && i + 1 < argc) setenv("PORT_ONLINE_SERVER", argv[++i], 1);
+        else if (!strcmp(argv[i], "--pad") && i + 1 < argc && parse_pad_slot(argv[i + 1], &pad_slot)) i++;
         else {
-            fprintf(stderr, "usage: %s [--game <game folder>] [--user <dir>] [--nls <c_1252.nls>] [--skip-intro] [--fullscreen | --windowed] [--online-server <host>[:<port>] | off]\n", argv[0]);
+            fprintf(stderr, "usage: %s [--game <game folder>] [--user <dir>] [--nls <c_1252.nls>] [--skip-intro] [--fullscreen | --windowed] [--online-server <host>[:<port>] | off] [--pad <1-8> | off]\n", argv[0]);
             return 2;
         }
     }
@@ -492,6 +507,7 @@ int main(int argc, char **argv) {
         delegate.userRoot = [NSString stringWithUTF8String:user];
         delegate.skipIntro = skip_intro != 0;
         delegate.fullScreen = full_screen;
+        delegate.padSlot = pad_slot;
         delegate.gameRoot = game ? [NSString stringWithUTF8String:game] : choose_game_folder();
         if (!delegate.gameRoot) { fprintf(stderr, "no game folder chosen\n"); return 2; }
         delegate.nlsPath = nls ? [NSString stringWithUTF8String:nls] : find_nls(delegate.userRoot);

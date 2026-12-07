@@ -119,13 +119,20 @@ r = subprocess.run([CC, '-O2', '-fobjc-arc', '-std=gnu11', *COMMON, *INC,
 if r.returncode:
     print('FAIL mac_tunnel.m', r.stderr[-1500:]); sys.exit(1)
 
+gamepad_obj = OUT / 'obj' / 'mac_gamepad.o'
+r = subprocess.run([CC, '-O2', '-fobjc-arc', '-std=gnu11', *COMMON, *INC, '-I', str(ROOT / 'macos'),
+                    '-c', str(ROOT / 'macos' / 'mac_gamepad.m'), '-o', str(gamepad_obj)],
+                   capture_output=True, text=True)
+if r.returncode:
+    print('FAIL mac_gamepad.m', r.stderr[-1500:]); sys.exit(1)
+
 exe = OUT / 'burnout-mac'
-(OUT / 'link.rsp').write_text('\n'.join(str(o) for o in objs + [host_obj, camera_obj, window_obj, tunnel_obj]))
+(OUT / 'link.rsp').write_text('\n'.join(str(o) for o in objs + [host_obj, camera_obj, window_obj, tunnel_obj, gamepad_obj]))
 r = subprocess.run([CXX, '-o', str(exe), f'@{OUT / "link.rsp"}', str(args.jit_lib.resolve()), *EXTRA_LIBS,
                     '-framework', 'Cocoa', '-framework', 'Metal', '-framework', 'QuartzCore',
                     '-framework', 'CoreAudio', '-framework', 'AudioToolbox',
                     '-framework', 'AVFoundation', '-framework', 'CoreMedia', '-framework', 'CoreVideo',
-                    '-framework', 'Network', '-framework', 'Security',
+                    '-framework', 'Network', '-framework', 'Security', '-framework', 'GameController',
                     # weak, optional: the packed dynamic-code table (AOT builds only)
                     '-Wl,-U,_port_dyn_table', '-Wl,-U,_port_dyn_count',
                     '-lm', '-lpthread'], capture_output=True, text=True)

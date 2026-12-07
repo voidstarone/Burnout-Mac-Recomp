@@ -1,6 +1,11 @@
 # Changelog
 
 ## Unreleased
+- **macOS: game controllers**: the AppKit host reads controllers through the GameController framework
+  and feeds the game's XInput pad (`macos/mac_gamepad.m`). `--pad <n>` picks the n-th connected
+  controller (default 1, `off` for none), and controllers are read while the window is in the
+  background, so two copies side by side (`--user`, `--pad 1` / `--pad 2`) each drive their own game.
+  A copy whose pad disconnects takes the next controller that connects, never one another copy reads.
 - **World and cars invisible with on-device compiled shaders (fixed)**: `vkd3d-shader` left every
   uniform declared with a semantic (`float4x4 world : World`) out of the SM1 constant table, so the
   game never set the world matrix and drew all meshes off screen; only UI, particles and skid marks

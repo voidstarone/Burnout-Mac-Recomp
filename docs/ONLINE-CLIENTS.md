@@ -59,7 +59,7 @@ Same command plus `--user <folder>`; start it a few seconds after the first:
 ```sh
 PORT_ONLINE_SERVER=127.0.0.1 PORT_TRACE_NET=1 \
   out/macos/burnout-mac --game "<game folder>" --user "$HOME/Library/Application Support/BurnoutPR-rival" \
-  --skip-intro --windowed
+  --skip-intro --windowed --pad 2
 ```
 
 - The folder gets its own save, sign-in token, shader caches and log. A new
@@ -73,6 +73,11 @@ PORT_ONLINE_SERVER=127.0.0.1 PORT_TRACE_NET=1 \
 - With the relay on, the second copy binds a free UDP port instead of the
   game's 7673, so both fit on one Mac.
 - Two copies are heavy for one Mac; lower the resolution if it stutters.
+- Give each copy its own controller: `--pad 1` for the first copy (the
+  default) and `--pad 2` for this one. Controllers are numbered in the order
+  they connected; each copy prints `PORT_NOTE gamepad: reading "<name>" as
+  pad <n>`. A copy reads its pad even when its window is in the background,
+  so one player can use the keyboard (front window) and the other a pad.
 
 To test challenges: copy 1 picks online Freeburn (no game open, so it
 creates one and hosts), then copy 2 picks it and joins. Watch the server log

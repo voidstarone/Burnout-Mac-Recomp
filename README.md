@@ -75,6 +75,7 @@ out/macos/burnout-mac --game "/path/to/Burnout Paradise The Ultimate Box"
 | `--fullscreen`, `--windowed` | start in native full screen or in a window (the choice is remembered) |
 | `--skip-intro` | skip the logo videos and press Enter until a key is pressed (for testing) |
 | `--online-server <host>[:<port>]` \| `off` | online server for this run; see [Online play](#online-play) |
+| `--pad <1-8>` \| `off` | which game controller this copy reads: the n-th connected (default 1); `off` reads none |
 
 The first start is slow: the JIT translates the game's code and every shader is compiled once. Both
 are cached in the user folder, so later starts are fast. When the app is not started from a
@@ -120,7 +121,6 @@ as environment variables.
 
 ## What doesn't work yet
 
-- Gamepads: only the keyboard is connected on macOS.
 - Rumble.
 - Intel Macs: the JIT emits ARM64 code only.
 
