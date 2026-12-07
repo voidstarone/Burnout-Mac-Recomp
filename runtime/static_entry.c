@@ -1931,6 +1931,38 @@ static void *game_watch_thread(void *arg) {
     }
     return NULL;
 }
+/* Host only, debugging: PORT_WATCH_COMM=1 follows the game's peer links
+ * (DirtySock CommUDP-like, update 0x008647C0). Every link record is on the
+ * list at [0x010F80B4], next at +0x84. Prints on change: +0x9C state (2
+ * connecting, 4 open, 5 INIT with another session id), +0xA0 session id,
+ * +0xA4/+0xA8 own/peer name hashes, +0x88 socket, +0x8C peer sockaddr, and
+ * +0xF4/+0xF8 last send/receive times. */
+static void *comm_watch_thread(void *arg) {
+    (void)arg;
+    enum { kMax = 16, kWords = 10 };
+    uint32_t links[kMax], last[kMax][kWords];
+    memset(last, 0xff, sizeof last);
+    for (;;) {
+        usleep(20000);
+        if (!g_flat) continue;
+        uint32_t count = 0;
+        for (uint32_t link = qos_rd(0x010f80b4u); link && heap_ptr(link) && count < kMax; link = qos_rd(link + 0x84u)) links[count++] = link;
+        for (uint32_t i = 0; i < count; i++) {
+            uint32_t l = links[i];
+            uint32_t now[kWords] = { l, qos_rd(l + 0x9cu), qos_rd(l + 0xa0u), qos_rd(l + 0xa4u), qos_rd(l + 0xa8u),
+                                     qos_rd(l + 0x88u), qos_rd(l + 0x8cu), qos_rd(l + 0x90u),
+                                     qos_rd(l + 0xf4u) / 1000u, qos_rd(l + 0xf8u) / 1000u };
+            if (memcmp(now, last[i], sizeof now)) {
+                const uint8_t *peer = g_flat + l + 0x8cu;
+                fprintf(stderr, "PORT_COMM link 0x%08X state=%u session=%08X own=%08X peer=%08X socket=0x%X peer_addr=%u.%u.%u.%u:%u sent_s=%u recv_s=%u\n",
+                        l, now[1], now[2], now[3], now[4], now[5], peer[4], peer[5], peer[6], peer[7],
+                        (unsigned)peer[2] << 8 | peer[3], now[8], now[9]);
+                memcpy(last[i], now, sizeof now);
+            }
+        }
+    }
+    return NULL;
+}
 /* Host only, debugging: PORT_WATCH_AUTOLOGIN=1 follows "remember me". The
  * online front-end object (vtables 0xA97870/0xA978F8/0xA97980) keeps its
  * state at +0x23158 and the remember flag at +0x23160 (+0x23161..63 nearby
@@ -1975,6 +2007,7 @@ static void input_script_start(void) {
     if (getenv("PORT_WATCH_AUTOLOGIN")) { pthread_t t; pthread_create(&t, NULL, autologin_watch_thread, NULL); pthread_detach(t); }
     if (getenv("PORT_WATCH_ONLINE")) { pthread_t t; pthread_create(&t, NULL, online_watch_thread, NULL); pthread_detach(t); }
     if (getenv("PORT_WATCH_GAME")) { pthread_t t; pthread_create(&t, NULL, game_watch_thread, NULL); pthread_detach(t); }
+    if (getenv("PORT_WATCH_COMM")) { pthread_t t; pthread_create(&t, NULL, comm_watch_thread, NULL); pthread_detach(t); }
     if (getenv("PORT_FIND_HEX")) { pthread_t t; pthread_create(&t, NULL, find_thread, NULL); pthread_detach(t); }
     if (getenv("PORT_WATCH_QOS")) { pthread_t t; pthread_create(&t, NULL, qos_watch_thread, NULL); pthread_detach(t); }
     const char *fifo = getenv("PORT_INPUT_FIFO");

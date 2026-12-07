@@ -161,6 +161,44 @@ used when +0x27D4 is set (always 1, set at 0x00882F4B); +0x27D8 is written
 by game code at 0x00651F62 (0) and 0x006520F8 (1). Then the `+ses` push
 (handler for the `play` event).
 
+## Two copies through the public server: link opens, then a crash (2026-12-07, open)
+
+Tested with `macos/splitscreen.sh 2` against burnout.ratbum.com (Raspberry Pi
+behind a home router). Debug aid `PORT_WATCH_COMM=1` prints each CommUDP link
+record on change (list at [0x010F80B4], next +0x84; +0x9C state, +0xA0
+session id, +0xA4/+0xA8 own/peer name hashes, +0x88 socket, +0x8C peer
+sockaddr, +0xF4/+0xF8 send/receive times).
+
+CommUDP update 0x008647C0, read from the disassembly:
+- Link states: 1 new, 2 connecting (the creator; sends INIT every 1 s),
+  3 listening (the joiner), 4 open, 5 INIT seen with another session id.
+- A packet belongs to a link when its sender/receiver hashes equal +0xA8/+0xA4
+  and its source sockaddr (family, port, address) equals +0x8C; a state-3 link
+  instead accepts an INIT/CONN carrying its session id (+0xA0) from its peer's
+  address, then goes to 2. Control handler 0x008640C0: INIT/POKE answered
+  with CONN; CONN in state 2 opens the link; DATA (0x80/0x100) in state 2
+  opens it too.
+- DirtySock socket layer: one-packet buffer per socket (+0xAC length, +0xB0
+  data, +0x9A from-address), overlapped WSARecvFrom 0x0086E810 polled with
+  WSAGetOverlappedResult by thread 0x0086E8F0; SocketRecvfrom 0x0086F250. The
+  receive time goes into the from-address's sin_zero (0x0086E7B0). The
+  runtime's emulation matches what this expects.
+
+First run: no link ever left state 2/3, and the host kicked the joiner after
+10 s. Cause: the router forwarded the UDP ports as TCP, so nothing reached the
+relay (docs/ONLINE-SERVER.md now says how to check). With UDP forwarded,
+**both links reached state 4** and traffic flowed both ways for about 6 s.
+
+Then the joiner crashed: the main-thread function 0x004EE980 (frame 0x348,
+`ret 0xC`) returned to 0x00000004, its return address overwritten. An earlier
+run crashed the host the same way (returned into heap 0x49B80894; same stack
+layout, esp 0x3007F5A8/AC). So something writes past a stack buffer below
+0x004EE980 once a second player is linked; its callees 0x004F57F0 and
+0x004F5930 are the place to start. Suspects: a mistranslated instruction,
+jump table or call cleanup in code only multiplayer runs; or peer data the
+game trusts arriving altered. Next: catch the first write to that return-
+address slot (guest-side watch) and log the writing instruction.
+
 ## Remember me (2026-12-07)
 
 The game signs in with a saved token instead of name and password:

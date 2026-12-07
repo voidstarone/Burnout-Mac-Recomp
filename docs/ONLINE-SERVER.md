@@ -98,6 +98,16 @@ ok   udp: probe answered, the server sees this machine as 198.51.100.7:54892
 all checks passed
 ```
 
+The smoke test does not reach the relay (UDP 17560): the relay ignores
+datagrams without a valid ticket, so there is nothing to answer. Behind a home
+router, forward every UDP port in the table above as **UDP** (a TCP-only
+forward passes the smoke test's QoS checks and still drops all game traffic).
+With two players in a game, `sudo tcpdump -ni any udp port 17560` on the
+server shows 44-byte datagrams coming in and 26-byte ones going out; nothing
+at all means the port is not forwarded. Symptom in the game: players join,
+never see each other, and the host kicks the other player after about 10 s
+(`gset KICK=... KICK_REASON=3` in the server log).
+
 A `WARN` about the handed-out address means `PUBLIC_ADDRESS` in `.env` does
 not match DNS.
 
@@ -140,9 +150,14 @@ Android: not yet. The Android front end needs the same TLS proxy (an
 
 ## Known gaps
 
-- Two players in one Freeburn session: the relay delivers their traffic, but
-  the game's peer link does not come up yet (ONLINE-PROGRESS.md, "Two game
-  copies"). Sign-in, sign-up, remember me and solo online Freeburn work.
+- Two players in one Freeburn session: the peer link comes up through the
+  relay, but a few seconds later one copy crashes (stack corruption on the
+  game's main thread; ONLINE-PROGRESS.md, "Two game copies"). Sign-in,
+  sign-up, remember me and solo online Freeburn work.
+- "Remember me" keeps one token per user folder whatever the server: a token
+  from another server is sent again at every sign-in and refused, which soon
+  locks the address out for up to 15 minutes. Workaround: zero
+  `Save/AutoLogin.BurnoutParadiseSave` in the user folder.
 - Road Rules times and stats are answered but not stored (they need the
   plausibility checks of rule 15).
 - The relay is plain UDP; a relayed datagram carries the player's ticket in
