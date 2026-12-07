@@ -35,5 +35,9 @@ server/target/
 server/captures/
 server/accounts.txt
 server/accounts.tmp
+server/login-tokens.txt
+server/login-tokens.tmp
 /accounts.txt
 /accounts.tmp
+/login-tokens.txt
+/login-tokens.tmp

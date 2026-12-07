@@ -65,6 +65,8 @@ player is `GPSHOST`. Live-tested: create, enter Freeburn, stay online.
 | `fupr PRES=1 JOIN=1` | code 0 | presence, not stored |
 | `hchk` | code 0, no `HASHn` | hashes' meaning unknown |
 | `rrlc`/`rrgt`/`rrup`, `gelo`, `evup`, `ocup`, `pent` | code 0, empty | Road Rules lists/records/uploads: nothing stored yet |
+| `gdel SET=0 FORCE=1` | code 0 | leave the game; the others get a fresh `+mgm` |
+| `gsea CANCEL=1` | code 0 | cancel a search; the server runs none |
 
 `+mgm` layout (parser 0x00885380): IDENT NAME HOST GPSHOST PARAMS ROOM
 CUSTFLAGS SYSFLAGS COUNT PRIV MINSIZE MAXSIZE NUMPART PARTSIZE0 SEED, then per
@@ -93,6 +95,31 @@ loop polls every 100 ms), `relay.rs`.
 Next: a two-player test (second account, second `--user` folder); watch
 `[relay]` drop counts and whether peers connect (`PORT_TRACE_NET=1`). Then
 `+ses` (the `play` event, handler 0x008826E0) if races need it, `glea`.
+
+## Remember me (2026-12-07)
+
+The game signs in with a saved token instead of name and password:
+
+- `auth` reply carries `TOKEN` (read at 0x00803040 from the stored `auth`
+  body, conn+0x150, at most 512 bytes). The sign-in flow keeps it at flow+4.
+- Once online (flow state 0x10/0x11) the flow posts message 0x31 with it;
+  the front end (0x005D4090) writes it to `Save\AutoLogin.BurnoutParadiseSave`
+  when the remember flag (+0x23160) is set, else writes 1024 zero bytes.
+  The flag is `token not empty` when the login screen opens (0x005D2490),
+  so with no token from the server the file was always zeroed.
+- Next start: `auth TOKEN=<hex>` (builder 0x007FF090; `NAME`/`PASS` only
+  when the token is empty). Live-tested: the second launch signed in by
+  itself.
+- Server: `server/src/login_tokens.rs`, file `server/login-tokens.txt`
+  (hashes only, `--login-tokens`). Single use, 30 days, 4 per account
+  (security rule 7).
+- Open: the user still sees a "Welcome to Paradise" popup after the
+  automatic sign-in. In that run `gsea` (then unknown) closed the
+  connection and the game signed in a second time; check whether the popup
+  remains now that `gdel`/`gsea` are answered.
+
+Debug aid: `PORT_WATCH_AUTOLOGIN=1` prints the login screen's state, remember
+flag and the saved token's length (never its text).
 
 Debug aid: `PORT_WATCH_GAME=1` prints the lobby game manager's state
 (+0x27B8) once a `+mgm` arrived.

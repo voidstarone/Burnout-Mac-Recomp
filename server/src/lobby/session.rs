@@ -15,16 +15,18 @@
 use super::connection::{Rejection, Responder};
 use super::password;
 use crate::accounts::{AccountError, AccountName, AccountStore, VerifiedAccount};
+use crate::clock::WallClock;
+use crate::login_tokens::{LoginToken, LoginTokenStore};
 use crate::throttle::LoginThrottle;
 use std::net::IpAddr;
 use std::sync::Arc;
 use super::fields::FieldLimits;
-use super::game_messages::{codes, game_reply, GamePush, GpscRequest, GqwkRequest, ServerSeat, GPSC, GQWK};
+use super::game_messages::{codes, game_reply, GamePush, GdelRequest, GpscRequest, GqwkRequest, GseaCancel, ServerSeat, GDEL, GPSC, GQWK, GSEA};
 use super::mailboxes::{Mailbox, Mailboxes};
 use crate::games::{GameDirectory, GameError, GameView, Player};
 use crate::relay::{virtual_address, Relay, Ticket};
 use super::messages::{
-    AcctReply, AcctRequest, AddrRequest, AuthReply, AuthRequest, AUTH, PersReply, PersRequest, PERS, FgetReply, FgetRequest, FGET, NewsItemReply, BuddyTarget, ClientConfigReply, NewsRequest, SeleReply, SeleRequest, SkeyReply, SkeyRequest,
+    AcctReply, AcctRequest, AddrRequest, AuthReply, AuthRequest, Credentials, AUTH, PersReply, PersRequest, PERS, FgetReply, FgetRequest, FGET, NewsItemReply, BuddyTarget, ClientConfigReply, NewsRequest, SeleReply, SeleRequest, SkeyReply, SkeyRequest,
     keepalive_ping, FuprRequest, FUPR, HchkRequest, HCHK, StatsRequest, PingReply, RentRequest, SlstReply, PING, SlstRequest, RENT, UsldReply, UsldRequest, SLST, UserSettings, UssvRequest, WhoPush, ussv_reply, USLD, USSV, ACCT, ADDR, NEWS, SELE, SERVER_SKEY_LEN, SKEY,
 };
 use super::packet::Packet;
@@ -49,6 +51,10 @@ const MAX_AUTH_ATTEMPTS: u32 = 5;
 pub struct LobbyServices {
     pub accounts: Arc<dyn AccountStore>,
     pub logins: Arc<LoginThrottle>,
+    /// "Remember me" tokens, issued with every login (rule 7).
+    pub login_tokens: Arc<dyn LoginTokenStore>,
+    /// Calendar time, for token expiry.
+    pub wall_clock: Arc<dyn WallClock>,
     /// Sent in news item 8.
     pub buddy: BuddyTarget,
     pub settings: Arc<dyn UserSettingsStore>,
@@ -143,37 +149,83 @@ impl<E: Entropy> LobbySession<E> {
             return Err(reject(&"too many login attempts"));
         }
         let request = AuthRequest::parse(packet, &self.limits).map_err(|e| reject(&e))?;
+        let verified = match request.credentials {
+            Credentials::Password { name, encoded_password } => self.check_password(&name, &encoded_password),
+            Credentials::Token(token) => self.check_token(&token),
+        };
+        let Some(account) = verified else {
+            return Ok(vec![AuthReply::Refused.to_packet()]);
+        };
+        let address = match self.peer {
+            IpAddr::V4(v4) => Some(v4),
+            IpAddr::V6(v6) => v6.to_ipv4_mapped(),
+        };
+        // A fresh token with every login: the game saves it only when the
+        // player ticked "remember me". Without one the login still stands.
+        let token = match self.services.login_tokens.issue(account.id, self.services.wall_clock.unix_seconds()) {
+            Ok(token) => Some(token),
+            Err(e) => {
+                eprintln!("{e}");
+                None
+            }
+        };
+        let personas = vec![account.name.as_str().to_owned()];
+        let reply = AuthReply::LoggedIn { name: account.name.as_str().to_owned(), address, personas, token };
+        self.logged_in = Some(account);
+        Ok(vec![reply.to_packet()])
+    }
+
+    /// The account when name and password match, throttled per account and
+    /// per address (rule 6).
+    fn check_password(&self, name: &[u8], encoded_password: &[u8]) -> Option<VerifiedAccount> {
         let key = self.server_key.expect("handshake done, so skey was answered");
         let address_key = format!("addr:{}", self.peer);
-        let Ok(name) = AccountName::parse(&request.name) else {
+        let Ok(name) = AccountName::parse(name) else {
             self.services.logins.record_failure(&[&address_key]);
-            return Ok(vec![AuthReply::Refused.to_packet()]);
+            return None;
         };
         let account_key = format!("acct:{}", name.as_str().to_ascii_lowercase());
         let keys = [account_key.as_str(), address_key.as_str()];
         if !self.services.logins.allowed(&keys) {
             eprintln!("security: login refused, throttled: {} from {}", name.as_str(), self.peer);
-            return Ok(vec![AuthReply::Refused.to_packet()]);
+            return None;
         }
-        let verified = password::decode(&key, &request.encoded_password)
+        let verified = password::decode(&key, encoded_password)
             .ok()
             .and_then(|password| self.services.accounts.verify(&name, &password));
-        let Some(account) = verified else {
-            eprintln!("security: login failed: {} from {}", name.as_str(), self.peer);
-            self.services.logins.record_failure(&keys);
-            return Ok(vec![AuthReply::Refused.to_packet()]);
-        };
-        // Only the account's count is cleared: one good login must not reset
-        // the count for an address that has been guessing at other accounts.
-        self.services.logins.record_success(&[&account_key]);
-        let address = match self.peer {
-            IpAddr::V4(v4) => Some(v4),
-            IpAddr::V6(v6) => v6.to_ipv4_mapped(),
-        };
-        let personas = vec![account.name.as_str().to_owned()];
-        let reply = AuthReply::LoggedIn { name: account.name.as_str().to_owned(), address, personas };
-        self.logged_in = Some(account);
-        Ok(vec![reply.to_packet()])
+        match verified {
+            Some(account) => {
+                // Only the account's count is cleared: one good login must not reset
+                // the count for an address that has been guessing at other accounts.
+                self.services.logins.record_success(&[&account_key]);
+                Some(account)
+            }
+            None => {
+                eprintln!("security: login failed: {} from {}", name.as_str(), self.peer);
+                self.services.logins.record_failure(&keys);
+                None
+            }
+        }
+    }
+
+    /// The account a saved login token belongs to. The token is used up
+    /// either way; failures count against the address like a wrong password.
+    fn check_token(&self, token: &LoginToken) -> Option<VerifiedAccount> {
+        let address_key = format!("addr:{}", self.peer);
+        if !self.services.logins.allowed(&[&address_key]) {
+            eprintln!("security: token login refused, throttled: {}", self.peer);
+            return None;
+        }
+        let account = self
+            .services
+            .login_tokens
+            .redeem(token, self.services.wall_clock.unix_seconds())
+            .and_then(|id| self.services.accounts.find(id));
+        if account.is_none() {
+            eprintln!("security: token login failed from {}", self.peer);
+            self.services.logins.record_failure(&[&address_key]);
+        }
+        account
     }
 
     fn create_account(&mut self, packet: &Packet) -> Result<Vec<Packet>, Rejection> {
@@ -252,6 +304,15 @@ impl<E: Entropy> LobbySession<E> {
         if let Some(game) = self.services.games.leave(user) {
             self.tell_others(&game, user);
         }
+    }
+
+    /// `gdel`: leave the current game; the players who stay are told.
+    fn leave(&self, packet: &Packet) -> Result<Vec<Packet>, Rejection> {
+        let reject = |reason: &dyn std::fmt::Display| Rejection::new(packet.command, reason);
+        GdelRequest::parse(packet, &self.limits).map_err(|e| reject(&e))?;
+        let account = self.logged_in.as_ref().ok_or_else(|| reject(&"not logged in"))?;
+        self.leave_game(account.id);
+        Ok(vec![game_reply(GDEL, super::packet::Tag::ZERO)])
     }
 
     /// `gqwk`: join an open game, or `nfnd` so the game creates one.
@@ -378,6 +439,12 @@ impl<E: Entropy> Responder for LobbySession<E> {
             }
             GQWK => self.quick_match(packet),
             GPSC => self.create_game(packet),
+            GDEL => self.leave(packet),
+            GSEA if self.persona.is_none() => Err(reject(&"no persona picked")),
+            GSEA => {
+                GseaCancel::parse(packet, &self.limits).map_err(|e| reject(&e))?;
+                Ok(vec![game_reply(GSEA, super::packet::Tag::ZERO)])
+            }
             USLD => self.load_settings(packet),
             USSV => self.save_settings(packet),
             _ => Err(reject(&"unknown command")),
@@ -425,6 +492,8 @@ mod tests {
         LobbyServices {
             accounts,
             logins: Arc::new(logins),
+            login_tokens: Arc::new(crate::login_tokens::MemoryLoginTokens::new(FixedEntropy(0x5c))),
+            wall_clock: Arc::new(FixedWallClock),
             buddy: BuddyTarget { address: std::net::Ipv4Addr::LOCALHOST, port: 13505 },
             settings: Arc::new(crate::settings::MemorySettings::default()),
             relay: Arc::new(Relay::new(games.clone(), Default::default())),
@@ -440,6 +509,14 @@ mod tests {
     }
 
     const PEER: IpAddr = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+
+    struct FixedWallClock;
+
+    impl WallClock for FixedWallClock {
+        fn unix_seconds(&self) -> u64 {
+            1_800_000_000
+        }
+    }
 
     fn handshaken(accounts: Arc<dyn AccountStore>) -> LobbySession<FixedEntropy> {
         handshaken_with(services(accounts))
@@ -475,7 +552,8 @@ mod tests {
         assert_eq!(session.respond(&auth("Nobody", b"hunter2")).unwrap()[0], AuthReply::Refused.to_packet());
         let reply = session.respond(&auth("racer", b"hunter2")).unwrap();
         assert_eq!(reply[0].code, Tag::ZERO);
-        assert_eq!(reply[0].body, b"NAME=Racer\nADDR=127.0.0.1\nPERSONAS=Racer\n\0");
+        let token = format!("TOKEN={}\n", "5c".repeat(32));
+        assert_eq!(reply[0].body, format!("NAME=Racer\nADDR=127.0.0.1\nPERSONAS=Racer\n{token}\0").into_bytes());
         assert_eq!(session.account().map(AccountName::as_str), Some("Racer"));
         assert!(session.respond(&auth("Racer", b"hunter2")).is_err(), "second login on one connection");
         let pers = |name: &str| Packet::new(PERS, Tag::ZERO, format!("PERS={name}\nMAC=$00\nCDEV=\n\0").into_bytes());
@@ -488,6 +566,49 @@ mod tests {
         assert_eq!(session.respond(&usld).unwrap()[0].body, b"TELE_NABL=1\n\0");
         assert_eq!(session.persona(), Some("Racer"));
         assert!(session.respond(&pers("Racer")).is_err(), "persona picked twice");
+    }
+
+    /// Different bytes on every draw, so each issued token differs.
+    struct CountingEntropy(u8);
+
+    impl Entropy for CountingEntropy {
+        fn fill(&mut self, buffer: &mut [u8]) -> std::io::Result<()> {
+            self.0 = self.0.wrapping_add(1);
+            buffer.fill(self.0);
+            Ok(())
+        }
+    }
+
+    fn token_of(reply: &Packet) -> String {
+        let fields = crate::lobby::fields::Fields::parse(&reply.body, &FieldLimits::default()).unwrap();
+        String::from_utf8(fields.get("TOKEN").expect("auth reply carries a token").to_vec()).unwrap()
+    }
+
+    fn token_auth(token: &str) -> Packet {
+        Packet::new(AUTH, Tag::ZERO, format!("VERS=x\nSKU=PC\nTOKEN={token}\nLOGD=x\nENTL=1\n\0").into_bytes())
+    }
+
+    #[test]
+    fn remember_me_token_signs_in_once_and_is_replaced() {
+        let accounts: Arc<dyn AccountStore> = Arc::new(MemoryAccounts::new(FixedEntropy(1)));
+        let mut shared = services(accounts.clone());
+        shared.login_tokens = Arc::new(crate::login_tokens::MemoryLoginTokens::new(CountingEntropy(0)));
+        handshaken_with(shared.clone()).respond(&acct("Racer", b"hunter2")).unwrap();
+        let first = token_of(&handshaken_with(shared.clone()).respond(&auth("Racer", b"hunter2")).unwrap()[0]);
+
+        let mut next_start = handshaken_with(shared.clone());
+        let reply = next_start.respond(&token_auth(&first)).unwrap();
+        assert_eq!(reply[0].code, Tag::ZERO);
+        assert!(reply[0].body.starts_with(b"NAME=Racer\n"));
+        assert_eq!(next_start.account().map(AccountName::as_str), Some("Racer"));
+        let second = token_of(&reply[0]);
+        assert_ne!(second, first, "a new token replaces the used one");
+
+        let mut replay = handshaken_with(shared.clone());
+        assert_eq!(replay.respond(&token_auth(&first)).unwrap()[0], AuthReply::Refused.to_packet());
+        assert_eq!(replay.account(), None);
+        let mut later = handshaken_with(shared);
+        assert_eq!(later.respond(&token_auth(&second)).unwrap()[0].code, Tag::ZERO);
     }
 
     /// A session logged in as `name` with its persona picked.
@@ -525,9 +646,14 @@ mod tests {
         let update = alpha.pushes();
         assert_eq!(update.len(), 1, "the creator is told");
         assert!(update[0].body.windows(8).any(|w| w == b"COUNT=3\n"), "server seat and two players");
-        drop(bravo);
+        let replies = bravo.respond(&game_command(GDEL, b"SET=0\nFORCE=1\n\0")).unwrap();
+        assert_eq!((replies[0].command, replies[0].code), (GDEL, Tag::ZERO));
         let update = alpha.pushes();
         assert!(update[0].body.windows(8).any(|w| w == b"COUNT=2\n"), "leaving is told too");
+        let replies = bravo.respond(&game_command(GSEA, b"CANCEL=1\n\0")).unwrap();
+        assert_eq!((replies[0].command, replies[0].code), (GSEA, Tag::ZERO));
+        drop(bravo);
+        assert!(alpha.pushes().is_empty(), "already left: nothing more to tell");
     }
 
     #[test]

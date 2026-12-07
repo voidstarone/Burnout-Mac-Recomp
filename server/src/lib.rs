@@ -11,6 +11,7 @@ pub mod games;
 pub mod hexdump;
 pub mod limits;
 pub mod lobby;
+pub mod login_tokens;
 pub mod qos;
 pub mod random;
 pub mod relay;

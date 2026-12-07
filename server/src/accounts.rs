@@ -137,6 +137,9 @@ pub trait AccountStore: Send + Sync {
     fn create(&self, name: &AccountName, password: &Password) -> Result<UserId, AccountError>;
     /// The account when it exists and the password matches.
     fn verify(&self, name: &AccountName, password: &Password) -> Option<VerifiedAccount>;
+    /// The account with this user ID, for a login that proved it another way
+    /// (a login token).
+    fn find(&self, id: UserId) -> Option<VerifiedAccount>;
 }
 
 struct Account {
@@ -276,6 +279,11 @@ impl<E: Entropy + Send> AccountStore for MemoryAccounts<E> {
             .unwrap_or(false);
         stored.filter(|_| matches).map(|(account, _)| account)
     }
+
+    fn find(&self, id: UserId) -> Option<VerifiedAccount> {
+        let accounts = self.accounts.lock().unwrap_or_else(|e| e.into_inner());
+        accounts.values().find(|account| account.id == id).map(|account| VerifiedAccount { name: account.name.clone(), id })
+    }
 }
 
 fn file_error(path: &Path, e: io::Error) -> AccountError {
@@ -382,6 +390,8 @@ mod tests {
         assert_eq!(store.verify(&upper, &password(b"hunter2")), Some(VerifiedAccount { name: name.clone(), id: UserId::FIRST }));
         assert_eq!(store.verify(&name, &password(b"hunter3")), None);
         assert_eq!(store.verify(&AccountName::parse(b"Nobody").unwrap(), &password(b"hunter2")), None);
+        assert_eq!(store.find(UserId::FIRST), Some(VerifiedAccount { name, id: UserId::FIRST }));
+        assert_eq!(store.find(UserId::new(3).unwrap()), None);
     }
 
     #[test]

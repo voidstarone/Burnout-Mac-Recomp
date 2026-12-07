@@ -41,6 +41,8 @@ fuzz_target!(|data: &[u8]| {
         LobbyServices {
             accounts: Arc::new(MemoryAccounts::new(FixedEntropy(4))),
             logins: Arc::new(LoginThrottle::new(ThrottlePolicy::default(), SystemClock)),
+            login_tokens: Arc::new(paradise_server::login_tokens::MemoryLoginTokens::new(FixedEntropy(5))),
+            wall_clock: Arc::new(paradise_server::clock::SystemWallClock),
             buddy: BuddyTarget { address: std::net::Ipv4Addr::LOCALHOST, port: 13505 },
             settings: Arc::new(paradise_server::settings::MemorySettings::default()),
             games: Arc::new(paradise_server::games::GameDirectory::default()),

@@ -17,6 +17,10 @@ use std::net::Ipv4Addr;
 pub const GQWK: Tag = Tag::new(b"gqwk");
 /// Create a game in GPS mode (`gcre` + 0xD00FE, 0x008830B0).
 pub const GPSC: Tag = Tag::new(b"gpsc");
+/// Leave the current game (`SET=0 FORCE=1` seen when quitting Freeburn).
+pub const GDEL: Tag = Tag::new(b"gdel");
+/// Matchmaking search; `CANCEL=1` stops one (seen after leaving a game).
+pub const GSEA: Tag = Tag::new(b"gsea");
 /// Pushed by the server: the game the player is in (handler 0x00884400,
 /// raised to the game as the `game` event).
 pub const MGM: Tag = Tag::new(b"+mgm");
@@ -237,6 +241,41 @@ fn flag(fields: &Fields, key: &'static str) -> Result<bool, MessageError> {
     }
 }
 
+/// `gdel`: leave (as host: close) the current game. Captured body:
+/// `SET=0 FORCE=1`. The server leaves the player out of their game either
+/// way; the fields only have to be 0 or 1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GdelRequest;
+
+impl GdelRequest {
+    const FIELDS: &'static [&'static str] = &["SET", "FORCE"];
+
+    pub fn parse(packet: &Packet, limits: &FieldLimits) -> Result<Self, MessageError> {
+        let fields = request_fields(packet, Self::FIELDS, limits)?;
+        for key in Self::FIELDS {
+            flag(&fields, key)?;
+        }
+        Ok(Self)
+    }
+}
+
+/// `gsea`: matchmaking search. Only `CANCEL=1` has been seen; the server
+/// runs no searches (quick match answers at once), so there is nothing to
+/// cancel and anything else is refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GseaCancel;
+
+impl GseaCancel {
+    pub fn parse(packet: &Packet, limits: &FieldLimits) -> Result<Self, MessageError> {
+        let fields = request_fields(packet, &["CANCEL"], limits)?;
+        if flag(&fields, "CANCEL")? {
+            Ok(Self)
+        } else {
+            Err(MessageError::BadField("CANCEL"))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -320,5 +359,14 @@ mod tests {
     fn reply_carries_the_code() {
         let reply = game_reply(GQWK, codes::NOT_FOUND);
         assert_eq!((reply.command, reply.code, reply.body.as_slice()), (GQWK, codes::NOT_FOUND, &[0u8][..]));
+    }
+
+    #[test]
+    fn parses_gdel_and_gsea_cancel() {
+        let limits = FieldLimits::default();
+        assert_eq!(GdelRequest::parse(&Packet::new(GDEL, Tag::ZERO, b"SET=0\nFORCE=1\n\0".to_vec()), &limits), Ok(GdelRequest));
+        assert!(GdelRequest::parse(&Packet::new(GDEL, Tag::ZERO, b"SET=2\n\0".to_vec()), &limits).is_err());
+        assert_eq!(GseaCancel::parse(&Packet::new(GSEA, Tag::ZERO, b"CANCEL=1\n\0".to_vec()), &limits), Ok(GseaCancel));
+        assert!(GseaCancel::parse(&Packet::new(GSEA, Tag::ZERO, b"GS0=1\n\0".to_vec()), &limits).is_err());
     }
 }

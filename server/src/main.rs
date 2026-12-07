@@ -19,6 +19,8 @@
 #![forbid(unsafe_code)]
 
 use paradise_server::accounts::{AccountName, AccountStore, MemoryAccounts};
+use paradise_server::clock::{SystemWallClock, WallClock};
+use paradise_server::login_tokens::{LoginTokenStore, MemoryLoginTokens};
 use paradise_server::lobby::password::Password;
 use paradise_server::capture;
 use paradise_server::hexdump::hexdump;
@@ -45,7 +47,7 @@ use std::thread;
 
 const USAGE: &str = "usage:
   paradise-server capture [--tcp PORT]... [--udp PORT]... [--bind ADDR] [--out DIR]
-  paradise-server serve [--bind ADDR] [--redirector-port PORT] [--lobby-port PORT] [--accounts FILE] [--captures DIR]
+  paradise-server serve [--bind ADDR] [--redirector-port PORT] [--lobby-port PORT] [--accounts FILE] [--login-tokens FILE] [--captures DIR]
   paradise-server add-account NAME [--accounts FILE]   (password on standard input)";
 
 /// Port the game's redirector host name is contacted on.
@@ -66,6 +68,8 @@ const RELAY_PORT: u16 = 17560;
 const SERVER_SEAT_USER_ID: u32 = 0x7fff_0000;
 /// Account file used when `--accounts` is not given.
 const DEFAULT_ACCOUNTS: &str = "accounts.txt";
+/// Login token file used when `--login-tokens` is not given, beside the accounts.
+const DEFAULT_LOGIN_TOKENS: &str = "login-tokens.txt";
 
 struct CaptureArgs {
     tcp: Vec<u16>,
@@ -79,6 +83,9 @@ struct ServeArgs {
     redirector_port: u16,
     lobby_port: u16,
     accounts: PathBuf,
+    /// "Remember me" login tokens (hashes only); next to the accounts file
+    /// unless given.
+    login_tokens: Option<PathBuf>,
     /// Where the buddy-port recordings go.
     captures: PathBuf,
 }
@@ -133,6 +140,7 @@ fn parse_serve_args(args: impl Iterator<Item = String>) -> Result<ServeArgs, Str
         redirector_port: REDIRECTOR_PORT,
         lobby_port: DEFAULT_LOBBY_PORT,
         accounts: PathBuf::from(DEFAULT_ACCOUNTS),
+        login_tokens: None,
         captures: PathBuf::from("captures"),
     };
     parse_flags(args, |flag, value| {
@@ -141,6 +149,7 @@ fn parse_serve_args(args: impl Iterator<Item = String>) -> Result<ServeArgs, Str
             "--redirector-port" => parsed.redirector_port = parse("port", value)?,
             "--lobby-port" => parsed.lobby_port = parse("port", value)?,
             "--accounts" => parsed.accounts = PathBuf::from(value),
+            "--login-tokens" => parsed.login_tokens = Some(PathBuf::from(value)),
             "--captures" => parsed.captures = PathBuf::from(value),
             _ => return Err(format!("unknown option '{flag}'")),
         }
@@ -279,6 +288,11 @@ fn run_serve(args: ServeArgs) -> std::io::Result<()> {
     let store = MemoryAccounts::open(OsEntropy, &args.accounts).map_err(std::io::Error::other)?;
     println!("{} accounts loaded from {}", store.len(), args.accounts.display());
     let accounts: Arc<dyn AccountStore> = Arc::new(store);
+    let wall_clock: Arc<dyn WallClock> = Arc::new(SystemWallClock);
+    let tokens_path = args.login_tokens.clone().unwrap_or_else(|| args.accounts.with_file_name(DEFAULT_LOGIN_TOKENS));
+    let tokens = MemoryLoginTokens::open(OsEntropy, &tokens_path, wall_clock.unix_seconds()).map_err(std::io::Error::other)?;
+    println!("{} login tokens loaded from {}", tokens.len(), tokens_path.display());
+    let login_tokens: Arc<dyn LoginTokenStore> = Arc::new(tokens);
     let qos = Arc::new(QosService::new(
         QosPorts { address: args.bind, probe: QOS_PROBE_PORT, firewall: QOS_FIREWALL_PORTS },
         OsEntropy,
@@ -321,6 +335,8 @@ fn run_serve(args: ServeArgs) -> std::io::Result<()> {
     let services = LobbyServices {
         accounts,
         logins: Arc::new(LoginThrottle::new(ThrottlePolicy::default(), SystemClock)),
+        login_tokens,
+        wall_clock,
         buddy: BuddyTarget { address: args.bind, port: BUDDY_PORT },
         settings: Arc::new(paradise_server::settings::MemorySettings::default()),
         games,

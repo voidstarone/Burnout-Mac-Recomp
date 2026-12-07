@@ -86,6 +86,12 @@ Security therefore comes from what the **server** decides and checks.
    address, with exponential back-off after failures.
 7. Sessions use random 256-bit tokens with an expiry, bound to one connection. A token is never
    accepted from a different connection.
+   The one exception is the game's "remember me" **login token**, which must outlive the
+   connection (the game keeps it in `Save\AutoLogin.BurnoutParadiseSave` and signs in with it,
+   instead of a name and password, at the next start). It is a random 256-bit value issued in the
+   `auth` reply; the server stores only its hash, never the token. Each token signs in once: using
+   it issues a new one and the old one stops working. Tokens expire after 30 days, an account keeps
+   at most 4 (the oldest is dropped), and failed token logins are throttled like failed passwords.
 8. Account and persona names are validated (length, character set, reserved words) on the server.
    Sign-up fields the server does not need (e-mail, birth date, gender) are checked for form and
    not stored.

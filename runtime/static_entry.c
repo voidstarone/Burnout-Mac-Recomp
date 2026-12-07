@@ -1926,7 +1926,48 @@ static void *game_watch_thread(void *arg) {
     }
     return NULL;
 }
+/* Host only, debugging: PORT_WATCH_AUTOLOGIN=1 follows "remember me". The
+ * online front-end object (vtables 0xA97870/0xA978F8/0xA97980) keeps its
+ * state at +0x23158 and the remember flag at +0x23160 (+0x23161..63 nearby
+ * flags); message 0x31 (0x005D4090) saves the login to
+ * Save\AutoLogin.BurnoutParadiseSave when the flag is set, else writes zeros.
+ * The token copy lives at [+0xCC]+0x14ECA; the profile's "forget login" flag
+ * at [+0x588]+0x1F1C8 also zeroes the file when the profile is saved
+ * (0x00629ECC). Prints the length of the token, never its text. */
+static void *autologin_watch_thread(void *arg) {
+    (void)arg;
+    uint32_t objects[8], count = 0, last[8][5];
+    memset(last, 0xff, sizeof last);
+    while (!count) {
+        sleep(2);
+        if (!g_flat) continue;
+        for (uint32_t va = 0x00400000u; va < 0x60000000u - 0x23200u && count < 8; va += 4) {
+            uint32_t vt = qos_rd(va);
+            if (vt != 0x00A97870u && vt != 0x00A978F8u && vt != 0x00A97980u) continue;
+            if (qos_rd(va + 0x23158u) > 0x20u) continue;
+            objects[count++] = va;
+            fprintf(stderr, "PORT_AUTOLOGIN object 0x%08X vtable=0x%08X\n", va, vt);
+        }
+    }
+    for (;;) {
+        usleep(20000);
+        for (uint32_t i = 0; i < count; i++) {
+            uint32_t o = objects[i], token = qos_rd(o + 0xccu), profile = qos_rd(o + 0x588u);
+            uint32_t len = 0;
+            if (heap_ptr(token)) while (len < 0x400u && g_flat[token + 0x14ecau + len]) len++;
+            uint32_t now[5] = { qos_rd(o), qos_rd(o + 0x23158u), qos_rd(o + 0x23160u),
+                                heap_ptr(profile) ? g_flat[profile + 0x1f1c8u] : 0xffu, len };
+            if (memcmp(now, last[i], sizeof now)) {
+                fprintf(stderr, "PORT_AUTOLOGIN 0x%08X vt=0x%08X state=%u flags(remember,61,62,63)=%08X profile_forget=%u token_len=%u\n",
+                        o, now[0], now[1], now[2], now[3], now[4]);
+                memcpy(last[i], now, sizeof now);
+            }
+        }
+    }
+    return NULL;
+}
 static void input_script_start(void) {
+    if (getenv("PORT_WATCH_AUTOLOGIN")) { pthread_t t; pthread_create(&t, NULL, autologin_watch_thread, NULL); pthread_detach(t); }
     if (getenv("PORT_WATCH_ONLINE")) { pthread_t t; pthread_create(&t, NULL, online_watch_thread, NULL); pthread_detach(t); }
     if (getenv("PORT_WATCH_GAME")) { pthread_t t; pthread_create(&t, NULL, game_watch_thread, NULL); pthread_detach(t); }
     if (getenv("PORT_FIND_HEX")) { pthread_t t; pthread_create(&t, NULL, find_thread, NULL); pthread_detach(t); }

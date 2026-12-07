@@ -5,6 +5,7 @@
 
 use super::fields::{percent_decode, FieldError, FieldLimits, Fields};
 use super::packet::{Packet, Tag};
+use crate::login_tokens::LoginToken;
 use std::fmt;
 use std::net::Ipv4Addr;
 
@@ -473,52 +474,73 @@ impl AcctReply {
 }
 
 /// `auth`: log in. The game sends the sign-up fields again (possibly empty);
-/// only the name and the encoded password are used, the rest only has to be
-/// printable text.
-#[derive(Clone, PartialEq, Eq)]
+/// only the credentials are used, the rest only has to be printable text.
+/// The request builder (0x007FF090) sends `NAME` and `PASS` when the player
+/// typed them, and `TOKEN` instead when it has a saved "remember me" token.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AuthRequest {
-    pub name: Vec<u8>,
-    /// `~` and the encoded password, percent-decoded.
-    pub encoded_password: Vec<u8>,
+    pub credentials: Credentials,
 }
 
-impl std::fmt::Debug for AuthRequest {
+/// How an `auth` proves the account. Secrets are not shown by `Debug`.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Credentials {
+    Password {
+        name: Vec<u8>,
+        /// `~` and the encoded password, percent-decoded.
+        encoded_password: Vec<u8>,
+    },
+    /// A token from an earlier `auth` reply (crate::login_tokens).
+    Token(LoginToken),
+}
+
+impl std::fmt::Debug for Credentials {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("AuthRequest").field("name", &String::from_utf8_lossy(&self.name)).finish_non_exhaustive()
+        match self {
+            Credentials::Password { name, .. } => {
+                f.debug_struct("Password").field("name", &String::from_utf8_lossy(name)).finish_non_exhaustive()
+            }
+            Credentials::Token(token) => f.debug_tuple("Token").field(token).finish(),
+        }
     }
 }
 
 impl AuthRequest {
     const FIELDS: &'static [&'static str] = &[
         "VERS", "SKU", "SLUS", "SDKVERS", "BUILDDATE", "NAME", "MAIL", "GEND", "SPAM", "BORN", "FROM", "LANG", "LOGD",
-        "ENTL", "MAC", "PASS",
+        "ENTL", "MAC", "PASS", "TOKEN",
     ];
     const MAX_OTHER_LEN: usize = 128;
 
     pub fn parse(packet: &Packet, limits: &FieldLimits) -> Result<Self, MessageError> {
         let fields = request_fields(packet, Self::FIELDS, limits)?;
-        for key in Self::FIELDS.iter().filter(|k| !matches!(**k, "VERS" | "NAME" | "PASS")) {
+        for key in Self::FIELDS.iter().filter(|k| !matches!(**k, "VERS" | "NAME" | "PASS" | "TOKEN")) {
             if let Some(value) = fields.get(key) {
                 if value.len() > Self::MAX_OTHER_LEN || !value.iter().all(|b| (0x20..0x7f).contains(b)) {
                     return Err(MessageError::BadField(key));
                 }
             }
         }
+        if let Some(token) = fields.get("TOKEN").filter(|token| !token.is_empty()) {
+            let token = LoginToken::parse(token).ok_or(MessageError::BadField("TOKEN"))?;
+            return Ok(Self { credentials: Credentials::Token(token) });
+        }
         let name = required(&fields, "NAME")?;
         if !name.iter().all(u8::is_ascii_graphic) {
             return Err(MessageError::BadField("NAME"));
         }
         let encoded_password = percent_decode(required(&fields, "PASS")?).ok_or(MessageError::BadField("PASS"))?;
-        Ok(Self { name: name.to_vec(), encoded_password })
+        Ok(Self { credentials: Credentials::Password { name: name.to_vec(), encoded_password } })
     }
 }
 
 /// Reply to `auth`. The game (0x0087D769) keeps `NAME`, `ADDR` and the whole
 /// body; `PERSONAS` (comma-separated, up to 4 of up to 32 characters) is read
-/// from it later (0x0087FFB0).
+/// from it later (0x0087FFB0), and `TOKEN` (0x00803040) by the sign-in flow,
+/// which hands it to the front end to save when "remember me" is ticked.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AuthReply {
-    LoggedIn { name: String, address: Option<Ipv4Addr>, personas: Vec<String> },
+    LoggedIn { name: String, address: Option<Ipv4Addr>, personas: Vec<String>, token: Option<LoginToken> },
     /// `pass`: wrong name or password, or too many attempts. One code for all,
     /// so the reply does not tell which names exist.
     Refused,
@@ -527,12 +549,15 @@ pub enum AuthReply {
 impl AuthReply {
     pub fn to_packet(&self) -> Packet {
         match self {
-            AuthReply::LoggedIn { name, address, personas } => {
+            AuthReply::LoggedIn { name, address, personas, token } => {
                 let mut fields = Fields::new().with("NAME", name.as_str());
                 if let Some(address) = address {
                     fields = fields.with("ADDR", address.to_string());
                 }
-                let fields = fields.with("PERSONAS", personas.join(","));
+                let mut fields = fields.with("PERSONAS", personas.join(","));
+                if let Some(token) = token {
+                    fields = fields.with("TOKEN", token.to_hex());
+                }
                 Packet::new(AUTH, Tag::ZERO, fields.encode())
             }
             AuthReply::Refused => Packet::new(AUTH, Tag::new(b"pass"), Fields::new().encode()),
@@ -1095,11 +1120,29 @@ SKU=PC\nSLUS=07604772/US\nSDKVERS=6.4.0.0\nBUILDDATE=\"Feb  2 2009\"\n\0";
     fn parses_auth_and_encodes_replies() {
         let body = b"VERS=x\nSKU=PC\nNAME=Racer\nMAIL=\nGEND=M\nPASS=\"~a b\"\n\0";
         let request = AuthRequest::parse(&Packet::new(AUTH, Tag::ZERO, body.to_vec()), &FieldLimits::default()).unwrap();
-        assert_eq!((request.name.as_slice(), request.encoded_password.as_slice()), (&b"Racer"[..], &b"~a b"[..]));
+        assert_eq!(
+            request.credentials,
+            Credentials::Password { name: b"Racer".to_vec(), encoded_password: b"~a b".to_vec() }
+        );
         assert!(!format!("{request:?}").contains('~'));
-        let reply = AuthReply::LoggedIn { name: "Racer".into(), address: Some(Ipv4Addr::LOCALHOST), personas: vec!["Racer".into()] };
+        let reply =
+            AuthReply::LoggedIn { name: "Racer".into(), address: Some(Ipv4Addr::LOCALHOST), personas: vec!["Racer".into()], token: None };
         assert_eq!(reply.to_packet().body, b"NAME=Racer\nADDR=127.0.0.1\nPERSONAS=Racer\n\0");
         assert_eq!(AuthReply::Refused.to_packet().code, Tag::new(b"pass"));
+    }
+
+    #[test]
+    fn auth_with_a_saved_token() {
+        let hex = "ab".repeat(32);
+        let token = LoginToken::parse(hex.as_bytes()).unwrap();
+        let body = format!("VERS=x\nTOKEN={hex}\nLOGD=x\nENTL=1\n\0");
+        let request = AuthRequest::parse(&Packet::new(AUTH, Tag::ZERO, body.into_bytes()), &FieldLimits::default()).unwrap();
+        assert_eq!(request.credentials, Credentials::Token(token.clone()));
+        assert!(!format!("{request:?}").contains("abab"), "Debug must not show the token");
+        let bad = Packet::new(AUTH, Tag::ZERO, b"TOKEN=xyz\n\0".to_vec());
+        assert_eq!(AuthRequest::parse(&bad, &FieldLimits::default()), Err(MessageError::BadField("TOKEN")));
+        let reply = AuthReply::LoggedIn { name: "R".into(), address: None, personas: vec!["R".into()], token: Some(token) };
+        assert_eq!(reply.to_packet().body, format!("NAME=R\nPERSONAS=R\nTOKEN={hex}\n\0").into_bytes());
     }
 
     #[test]
