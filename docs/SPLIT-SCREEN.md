@@ -15,6 +15,8 @@ Status (December 2026):
 | Borderless tiles, 2 to 4 players (`--tile`) | works; frame rate was fine with 2 copies |
 | Sound from player 1 only (`--mute`) | works |
 | Launcher (`macos/splitscreen.sh`) | works |
+| Extra players get player 1's save (cars, progress) | launcher copies it at every start |
+| Extra players sign in by themselves (companion accounts) | built; needs the server from December 2026 or later |
 | Copies in the same online game | they join it; see [ONLINE-CLIENTS.md](ONLINE-CLIENTS.md) |
 | Seeing each other's cars, challenges, races | **not yet**: the peer connection between two copies does not come up ([ONLINE-PROGRESS.md](ONLINE-PROGRESS.md), "Two game copies") |
 
@@ -23,19 +25,46 @@ Until the peer connection works, each player drives alone in the same game.
 ## Quick start
 
 ```sh
-macos/splitscreen.sh 2 --game "<game folder>"                 # 2 to 4 players
-macos/splitscreen.sh 2 --game "<game folder>" --online-server 127.0.0.1   # local server
+macos/splitscreen.sh 2 --game "<game folder>"                                # 2 to 4 players, local server
+macos/splitscreen.sh --server burnout.ratbum.com 2 --game "<game folder>"   # a remote server
 ```
+
+### Server
+
+By default the copies play on a server on this Mac (`--server local`). The
+launcher starts `server/target/release/paradise-server serve --accounts
+server/accounts.txt` (build it with `cd server && cargo build --release`),
+waits for it to listen, and stops it when the copies end. Its log is
+`~/Library/Application Support/BurnoutPR/splitscreen-server.log`. If a
+server already listens on 127.0.0.1 the launcher uses that one and leaves it
+running; restart it yourself after rebuilding the server.
+
+`--server <host>` (before the player count) plays on another server
+instead, for example `--server burnout.ratbum.com`. `SPLITSCREEN_SERVER`
+sets the default. Either way every copy gets `--online-server`, so the
+launcher refuses that option on its command line.
+
+The local server has its own accounts, so player 1 needs an account there
+(`paradise-server add-account <name> --accounts server/accounts.txt`, or
+create one in the game). Player 1's saved login for the local server is kept
+in `Save/AutoLogin.BurnoutParadiseSave.local-server`: while the copies run,
+the launcher puts it in place of player 1's normal saved login (kept as
+`.normal`) and swaps them back when the copies end, so a normal start still
+signs in to the usual server.
 
 1. Connect one controller per player before you start, or plan on one
    player using the keyboard (see [Controllers](#controllers)).
-2. Each window shows a separate game. Sign each copy in with a **different
-   account**: the same account twice gives both copies one user ID and relay
-   address, and they lose each other (see ONLINE-CLIENTS.md).
+2. Sign player 1 in with "remember me" ticked (once; later starts sign in
+   by themselves). The launcher waits for that sign-in, then the other copies
+   start and sign in by themselves as player 1's companions (see
+   [Logins](#logins)).
 3. In each copy, pick online Freeburn. The first copy hosts and the others
    join it.
 4. Stop with Ctrl-C in the terminal (closes every copy), or quit the copies
    one at a time (Command-Q in the copy in front).
+
+`--new-logins`, given before the player count, makes every extra player
+ask for its companion login again (see [Logins](#logins)).
 
 Any other `burnout-mac` options (`--game`, `--skip-intro`,
 `--online-server`, `--nls`) are passed to every copy. `--user`, `--pad`,
@@ -47,7 +76,9 @@ command line.
 | | Player 1 | Player *i* (2 to 4) |
 |---|---|---|
 | User folder | `~/Library/Application Support/BurnoutPR` (your normal one) | `~/Library/Application Support/BurnoutPR-p<i>` |
-| Save, sign-in token, shader caches, log | your own | its own (new folder: new profile, no progress) |
+| Save (`Profile.BurnoutParadiseSave`: cars, progress, licence) | your own | a copy of player 1's, made at every start |
+| Online account | yours | your companion account, `<your name>-<i>` |
+| Sign-in token, shader caches | your own | its own |
 | Controls | yours | a copy of player 1's `controls.ini`, made once if the folder has none |
 | Controller | `--pad 1` | `--pad <i>` |
 | Window | `--tile 1/<n>` | `--tile <i>/<n>` |
@@ -56,6 +87,47 @@ command line.
 
 The script starts the copies 4 seconds apart so that they don't all load at
 the same moment.
+
+### Player 1's save
+
+Before any copy starts, the launcher copies player 1's
+`Save/Profile.BurnoutParadiseSave` into every extra player's folder, so all
+players have player 1's cars (DLC cars too, once player 1 has the Burnout
+License), progress and unlocked world. Whatever an extra player earns is
+lost at the next start, when player 1's save is copied over it again. The
+first time an extra player's own save is replaced, it is kept beside it as
+`Profile.BurnoutParadiseSave.own`.
+
+### Logins
+
+Each extra player signs in to its own **companion account** of player 1's
+account: player 2 of `rat` is `rat-2` (`rat-2-1` and so on if another player
+already has that name). Companion accounts have their own user ID, so the
+copies see each other in a game. They have no password: they sign in only
+through player 1.
+
+How a player folder gets its login:
+
+1. A folder with no saved login, or with one for another server than this
+   run's (the launcher notes the server in `<player folder>/splitscreen-server`),
+   needs a companion request; with `--new-logins`, every folder does.
+2. The launcher starts player 1 and waits up to 180 s for it to sign in and
+   save a new "remember me" token.
+3. It writes that token, `-` and the player number into the extra player's
+   `Save/AutoLogin.BurnoutParadiseSave`. The game sends it as its saved
+   token (`auth TOKEN=<token>-2`).
+4. The server checks player 1's token without using it up, creates or finds
+   the companion account and answers with the companion's own token, which
+   the game saves. From then on that folder signs in on its own, like any
+   remembered login.
+
+If player 1 doesn't sign in within 180 s (offline, or "remember me" not
+ticked), the other copies start anyway with no saved login and sign in by
+hand.
+
+Use `--new-logins` when an extra player keeps failing to sign in, or to turn
+a folder that had signed in to an ordinary account on the same server into a
+companion.
 
 ## Screen layout
 
@@ -133,6 +205,7 @@ out/macos/burnout-mac --game "<game folder>" --user "$HOME/Library/Application S
 | A copy doesn't react to the controller | Its log says `waiting for pad <i>`: fewer controllers are connected than players. Connect another, or use the keyboard in that window. |
 | Keyboard works in menus but the car doesn't move | No `controls.ini` in that user folder (see [Keyboard](#keyboard)). |
 | Both copies follow the same controller | The two processes listed the pads in different orders. Check each log's `reading "<name>"` line and report it; choosing a pad by name is not built yet. |
+| An extra player is stuck signing in | Its saved login is for another server or expired. Start with `--new-logins`. |
 | Copies can't sign in, log says `online server '…' does not resolve` | The server's name doesn't resolve from this Mac. Use `--online-server <host>` for another server, or `127.0.0.1` with a local one (ONLINE-CLIENTS.md). |
 | Other players are listed in the game but you never see their cars | The peer connection is not working yet (status table at the top). |
 | Stutter | Every copy runs a whole game. Lower the resolution or the quality in each copy's options. |
@@ -145,7 +218,9 @@ out/macos/burnout-mac --game "<game folder>" --user "$HOME/Library/Application S
 | `macos/mac_game_window.m` | `GameTileFrame` (tile geometry), the borderless `GameTileWindow`, `GameDisplayModes` for a screen or a tile |
 | `macos/mac_host.m` | `--pad`, `--tile`, `--mute`; hides menu bar and Dock for tiles; offers the tile size as the desktop |
 | `macos/mac_audio_out.c` | `PORT_AUDIO_MUTE` |
-| `macos/splitscreen.sh` | the launcher |
+| `macos/splitscreen.sh` | the launcher; copies player 1's save, writes companion requests |
+| `server/src/accounts.rs` | companion accounts (`AccountStore::companion`, `CompanionSlot`) |
+| `server/src/lobby/session.rs` | `check_companion`: the companion login |
 | `runtime/static_bridges.c` | the virtual Xbox 360 pad every copy shows the game (`PORT_GAMEPAD=0` hides it) |
 
 Still to do for real split-screen play, in order: the peer connection
