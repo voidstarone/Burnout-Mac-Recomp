@@ -73,6 +73,9 @@ PORT_ONLINE_SERVER=127.0.0.1 PORT_TRACE_NET=1 \
 - With the relay on, the second copy binds a free UDP port instead of the
   game's 7673, so both fit on one Mac.
 - Two copies are heavy for one Mac; lower the resolution if it stutters.
+- `macos/splitscreen.sh <2-4> --game "<game folder>"` starts every copy at
+  once, tiled borderless on one screen ([SPLIT-SCREEN.md](SPLIT-SCREEN.md)); pass
+  `--online-server 127.0.0.1` for the local server.
 - Give each copy its own controller: `--pad 1` for the first copy (the
   default) and `--pad 2` for this one. Controllers are numbered in the order
   they connected; each copy prints `PORT_NOTE gamepad: reading "<name>" as

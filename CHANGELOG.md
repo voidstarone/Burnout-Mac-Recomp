@@ -1,6 +1,19 @@
 # Changelog
 
 ## Unreleased
+- **Online: two players link up**: through the public server, two copies' peer links now open
+  (the blocker was the server's router forwarding the UDP ports as TCP; docs/ONLINE-SERVER.md says
+  how to check). One copy still crashes a few seconds later (docs/ONLINE-PROGRESS.md). Debug aid
+  `PORT_WATCH_COMM=1` prints the game's CommUDP link records.
+- **DLC cars unlock with the Burnout License**: the 15 paid DLC cars (Legendary, Toy and Boost
+  Special cars) are no longer owned from the start. They are awarded when the profile earns the
+  Burnout License, and stay: the licence rank is saved with the profile and never goes down, so every
+  later start owns them again (`runtime/port_dlc.c`, new hook `dlc-cars-on-licence` at `0x0050BE90`).
+  `PORT_DLC_CARS=always` gives them from the start as before, `PORT_DLC_CARS=0` never.
+- **macOS: split screen windows**: `--tile <i>/<n>` puts the window borderless on part of the
+  screen (halves for 2, quarters for 3 and 4, clear of the camera housing) and offers the game that
+  part's size as its desktop resolution; `--mute` plays silence. `macos/splitscreen.sh <2-4>` starts
+  one copy per player with its own tile, controller and user folder.
 - **macOS: game controllers**: the AppKit host reads controllers through the GameController framework
   and feeds the game's XInput pad (`macos/mac_gamepad.m`). `--pad <n>` picks the n-th connected
   controller (default 1, `off` for none), and controllers are read while the window is in the

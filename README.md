@@ -76,6 +76,8 @@ out/macos/burnout-mac --game "/path/to/Burnout Paradise The Ultimate Box"
 | `--skip-intro` | skip the logo videos and press Enter until a key is pressed (for testing) |
 | `--online-server <host>[:<port>]` \| `off` | online server for this run; see [Online play](#online-play) |
 | `--pad <1-8>` \| `off` | which game controller this copy reads: the n-th connected (default 1); `off` reads none |
+| `--tile <i>/<n>` | borderless window on part <i> of the screen split <n> ways (n up to 4); see [Split screen](#split-screen) |
+| `--mute` | play no sound (for the extra copies in a split screen) |
 
 The first start is slow: the JIT translates the game's code and every shader is compiled once. Both
 are cached in the user folder, so later starts are fast. When the app is not started from a
@@ -103,6 +105,21 @@ test clients: [docs/ONLINE-CLIENTS.md](docs/ONLINE-CLIENTS.md),
 [docs/ONLINE-PROGRESS.md](docs/ONLINE-PROGRESS.md). Security rules:
 [docs/ONLINE-SECURITY.md](docs/ONLINE-SECURITY.md).
 
+### Split screen
+
+The game itself has no split screen, so this runs one copy of the game per player, all signed in to
+the online server and joined to the same online Freeburn:
+
+```sh
+macos/splitscreen.sh 2 --game "<game folder>"     # 2 to 4 players
+```
+
+Each copy gets a borderless window on its part of the screen, its own controller and its own user
+folder; sign each in with a different account and pick online Freeburn in each. The copies join the
+same game and link up, but one copy crashes a few seconds later (being worked on). Details,
+controllers, keyboard and troubleshooting:
+[docs/SPLIT-SCREEN.md](docs/SPLIT-SCREEN.md).
+
 ## Settings (`port.env`)
 
 A `port.env` file in the game folder sets extra options as `KEY=VALUE` lines; the same keys also work
@@ -113,6 +130,7 @@ as environment variables.
 | `PORT_LANGUAGE=de` | game language (`de`, `fr_fr`, `en_uk`, …) |
 | `PORT_SIM_HZ=120` | 120 Hz simulation step (default 60) |
 | `PORT_MOD_ROOT=0` | disable the `port-mods` overlay (Remastered vehicles) |
+| `PORT_DLC_CARS=always` | own the 15 paid DLC cars from the start (default: once the profile earns the Burnout License; `0`: never) |
 | `PORT_ONLINE_SERVER=<host>` | online server, same as `--online-server` |
 
 **Optional Remastered vehicles:** if you also own *Burnout Paradise Remastered*, its 41 extra vehicles

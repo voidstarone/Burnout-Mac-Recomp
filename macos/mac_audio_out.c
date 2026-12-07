@@ -4,24 +4,33 @@
 #include <AudioToolbox/AudioToolbox.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
 void dsoundt_mix(float *out, uint32_t frames);
 
 static AudioUnit g_unit;
 static uint32_t g_rate, g_channels;
+/* PORT_AUDIO_MUTE=1 (--mute): the mixer still runs, so the game's sound
+ * timing is unchanged, but silence is played. For extra copies on one Mac. */
+static int g_mute;
 
 static OSStatus on_render(void *ref, AudioUnitRenderActionFlags *flags,
                           const AudioTimeStamp *ts, UInt32 bus, UInt32 frames,
                           AudioBufferList *data) {
     (void)ref; (void)flags; (void)ts; (void)bus;
-    if (data->mNumberBuffers > 0 && data->mBuffers[0].mData)
+    if (data->mNumberBuffers > 0 && data->mBuffers[0].mData) {
         dsoundt_mix((float *)data->mBuffers[0].mData, frames);
+        if (g_mute) memset(data->mBuffers[0].mData, 0, data->mBuffers[0].mDataByteSize);
+    }
     return noErr;
 }
 
 /* Returns 0 when the output is running. */
 int port_audio_start(uint32_t rate, uint32_t channels) {
     if (g_unit) return 0;
+    const char *mute = getenv("PORT_AUDIO_MUTE");
+    g_mute = mute && mute[0] && mute[0] != '0';
     AudioComponentDescription desc = {
         kAudioUnitType_Output, kAudioUnitSubType_DefaultOutput,
         kAudioUnitManufacturer_Apple, 0, 0 };

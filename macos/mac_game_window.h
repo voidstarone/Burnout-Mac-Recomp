@@ -7,7 +7,10 @@
  *                        owns the native window record DXVK reads.
  *   GameWindowController resizable window that keeps the game's aspect ratio,
  *                        native macOS full screen (green button, View menu,
- *                        Control-Command-F), remembered frame and mode.
+ *                        Control-Command-F), remembered frame and mode; or a
+ *                        borderless tile of the screen (several copies side
+ *                        by side, --tile).
+ *   GameTileFrame        where tile i of n goes on a screen.
  *   GameDisplayModes     the resolutions offered to the game for a screen.
  *
  * No game code, no assets and no license data live in this file.
@@ -40,6 +43,11 @@ typedef struct MacNativeWindow {
 
 @interface GameWindowController : NSWindowController <NSWindowDelegate>
 - (instancetype)initWithView:(GameSurfaceView *)view title:(NSString *)title;
+/* A borderless window covering `frame` (screen coordinates), fixed in place,
+ * never full screen; it remembers nothing, so copies don't overwrite each
+ * other's saved window. */
+- (instancetype)initWithView:(GameSurfaceView *)view title:(NSString *)title
+                   tileFrame:(NSRect)frame;
 /* Shows the window, in full screen if `fullScreen`. */
 - (void)showWindowInFullScreen:(BOOL)fullScreen;
 /* The back buffer size the game chose (main thread). */
@@ -50,10 +58,20 @@ typedef struct MacNativeWindow {
 /* Full screen or not when the window was last closed; NO the first time. */
 BOOL GameWindowPrefersFullScreen(void);
 
-/* Resolutions for `screen`, as width/height pairs in `sizes` (capacity
- * `capacity` pairs): common sizes that fit, the screen's size in points and its
- * size in pixels. Returns the pair count; `desktop` gets the pixel size. */
-uint32_t GameDisplayModes(NSScreen *screen, uint32_t *sizes, uint32_t capacity,
-                          NSSize *desktop);
+/* Most copies one screen is split into. */
+#define GAME_TILE_MAX 4
+
+/* Tile `index` (1-based) of `count` (1..GAME_TILE_MAX) on `screen`: the whole
+ * screen below the camera housing for 1, top and bottom halves for 2 (wide
+ * halves fit a 16:9 picture better than tall ones), quarters for 3 and 4
+ * (left to right, top row first). NSZeroRect when out of range. */
+NSRect GameTileFrame(NSScreen *screen, unsigned index, unsigned count);
+
+/* Resolutions for an area of `points` at `scale` pixels per point (a
+ * screen, or one tile of it), as width/height pairs in `sizes` (capacity
+ * `capacity` pairs): the area's size in pixels and in points, then common
+ * sizes that fit. Returns the pair count; `desktop` gets the pixel size. */
+uint32_t GameDisplayModes(NSSize points, CGFloat scale, uint32_t *sizes,
+                          uint32_t capacity, NSSize *desktop);
 
 NS_ASSUME_NONNULL_END

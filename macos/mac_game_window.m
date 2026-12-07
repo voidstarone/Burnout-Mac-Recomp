@@ -109,9 +109,34 @@ BOOL GameWindowPrefersFullScreen(void) {
     return [NSUserDefaults.standardUserDefaults boolForKey:kFullScreenKey];
 }
 
+/* Borderless windows refuse key status by default; the game needs the
+ * keyboard. */
+@interface GameTileWindow : NSWindow
+@end
+@implementation GameTileWindow
+- (BOOL)canBecomeKeyWindow { return YES; }
+- (BOOL)canBecomeMainWindow { return YES; }
+@end
+
+NSRect GameTileFrame(NSScreen *screen, unsigned index, unsigned count) {
+    if (count < 1 || count > GAME_TILE_MAX || index < 1 || index > count) return NSZeroRect;
+    /* The whole screen (the menu bar and Dock hide themselves), less the
+     * camera housing on screens that have one. */
+    NSRect area = screen.frame;
+    if (@available(macOS 12.0, *)) area.size.height -= screen.safeAreaInsets.top;
+    if (count == 1) return area;
+    CGFloat halfW = floor(area.size.width / 2), halfH = floor(area.size.height / 2);
+    CGFloat top = area.origin.y + area.size.height - halfH;    /* Cocoa: y grows upwards */
+    if (count == 2)
+        return NSMakeRect(area.origin.x, index == 1 ? top : area.origin.y, area.size.width, halfH);
+    unsigned column = (index - 1) % 2, row = (index - 1) / 2;
+    return NSMakeRect(area.origin.x + column * halfW, row == 0 ? top : area.origin.y, halfW, halfH);
+}
+
 @implementation GameWindowController {
     GameSurfaceView *_surface;
     NSSize _gameResolution;
+    BOOL _tiled;
 }
 
 - (instancetype)initWithView:(GameSurfaceView *)view title:(NSString *)title {
@@ -144,6 +169,26 @@ BOOL GameWindowPrefersFullScreen(void) {
     return self;
 }
 
+- (instancetype)initWithView:(GameSurfaceView *)view title:(NSString *)title
+                   tileFrame:(NSRect)frame {
+    NSWindow *window = [[GameTileWindow alloc] initWithContentRect:frame
+                                                         styleMask:NSWindowStyleMaskBorderless
+                                                           backing:NSBackingStoreBuffered
+                                                             defer:NO];
+    if (!(self = [super initWithWindow:window])) return nil;
+    _surface = view;
+    _tiled = YES;
+    window.title = title;    /* shown in the Window menu and Mission Control */
+    window.releasedWhenClosed = NO;
+    window.backgroundColor = NSColor.blackColor;
+    window.collectionBehavior = NSWindowCollectionBehaviorFullScreenNone;
+    window.contentView = view;
+    window.delegate = self;
+    [window setFrame:frame display:NO];
+    [window makeFirstResponder:view];
+    return self;
+}
+
 - (BOOL)isFullScreen {
     return (self.window.styleMask & NSWindowStyleMaskFullScreen) != 0;
 }
@@ -151,14 +196,15 @@ BOOL GameWindowPrefersFullScreen(void) {
 - (void)showWindowInFullScreen:(BOOL)fullScreen {
     [self showWindow:nil];
     [self.window makeKeyAndOrderFront:nil];
-    if (fullScreen && !self.isFullScreen) [self.window toggleFullScreen:nil];
+    if (fullScreen && !_tiled && !self.isFullScreen) [self.window toggleFullScreen:nil];
 }
 
 - (void)setGameResolution:(NSSize)pixels {
     if (pixels.width <= 0 || pixels.height <= 0 || NSEqualSizes(pixels, _gameResolution)) return;
     _gameResolution = pixels;
     _surface.contentAspect = pixels;
-    if (!self.isFullScreen) [self fitWindowToGame];
+    /* A tile keeps its place; the surface adds bars instead. */
+    if (!self.isFullScreen && !_tiled) [self fitWindowToGame];
 }
 
 /* Windowed: the content keeps the game's aspect ratio. The width stays, the
@@ -224,10 +270,8 @@ static uint32_t add_mode(uint32_t *sizes, uint32_t count, uint32_t capacity,
     return count + 1;
 }
 
-uint32_t GameDisplayModes(NSScreen *screen, uint32_t *sizes, uint32_t capacity,
-                          NSSize *desktop) {
-    NSSize points = screen.frame.size;
-    CGFloat scale = screen.backingScaleFactor;
+uint32_t GameDisplayModes(NSSize points, CGFloat scale, uint32_t *sizes,
+                          uint32_t capacity, NSSize *desktop) {
     NSSize pixels = NSMakeSize(round(points.width * scale), round(points.height * scale));
     if (desktop) *desktop = pixels;
 

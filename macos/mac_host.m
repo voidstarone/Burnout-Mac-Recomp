@@ -265,10 +265,12 @@ static void backbuffer_changed(void *context, int width, int height) {
 
 /* The resolutions the game's options offer: the screen's size in pixels and
  * in points, and the common sizes that fit on it. */
-static void offer_display_modes(NSScreen *screen) {
+/* The game sees `area` (points: the screen, or this copy's tile) as the
+ * desktop, so a new profile starts at a size that fills it. */
+static void offer_display_modes(NSSize area, CGFloat scale) {
     static uint32_t sizes[2 * MAX_DISPLAY_MODES];
     NSSize desktop = NSZeroSize;
-    uint32_t count = GameDisplayModes(screen, sizes, MAX_DISPLAY_MODES, &desktop);
+    uint32_t count = GameDisplayModes(area, scale, sizes, MAX_DISPLAY_MODES, &desktop);
     port_set_display_modes((int)desktop.width, (int)desktop.height, sizes, (int)count);
     fprintf(stderr, "PORT_NOTE display %.0fx%.0f, %u resolutions offered\n",
             desktop.width, desktop.height, count);
@@ -282,6 +284,8 @@ static void offer_display_modes(NSScreen *screen) {
 @property(assign) BOOL skipIntro;
 @property(assign) int fullScreen;        /* 1 / 0 from the command line, -1: as last time */
 @property(assign) unsigned padSlot;      /* --pad: which controller this copy reads, 0 = none */
+@property(assign) unsigned tileIndex;    /* --tile i/n: this copy's part of the screen, 0 = none */
+@property(assign) unsigned tileCount;
 @end
 @implementation AppDelegate
 - (void)applicationDidFinishLaunching:(NSNotification *)note {
@@ -289,11 +293,25 @@ static void offer_display_modes(NSScreen *screen) {
     install_main_menu(@"Burnout Paradise");
 
     GameView *view = [[[GameView alloc] initWithFrame:NSMakeRect(0, 0, 1280, 720)] autorelease];
-    self.windowController = [[[GameWindowController alloc] initWithView:view title:title] autorelease];
-    BOOL fullScreen = self.fullScreen >= 0 ? self.fullScreen != 0 : GameWindowPrefersFullScreen();
-    [self.windowController showWindowInFullScreen:fullScreen];
-
-    offer_display_modes(self.windowController.window.screen ?: NSScreen.mainScreen);
+    NSScreen *screen = NSScreen.mainScreen;
+    if (self.tileIndex) {
+        NSRect tile = GameTileFrame(screen, self.tileIndex, self.tileCount);
+        title = [NSString stringWithFormat:@"%@ - player %u", title, self.tileIndex];
+        self.windowController = [[[GameWindowController alloc] initWithView:view title:title
+                                                                  tileFrame:tile] autorelease];
+        /* Tiles cover the menu bar and Dock: both hide while a copy is in
+         * front and show when the pointer reaches them. */
+        NSApp.presentationOptions = NSApplicationPresentationAutoHideMenuBar |
+                                    NSApplicationPresentationAutoHideDock;
+        [self.windowController showWindowInFullScreen:NO];
+        offer_display_modes(tile.size, screen.backingScaleFactor);
+    } else {
+        self.windowController = [[[GameWindowController alloc] initWithView:view title:title] autorelease];
+        BOOL fullScreen = self.fullScreen >= 0 ? self.fullScreen != 0 : GameWindowPrefersFullScreen();
+        [self.windowController showWindowInFullScreen:fullScreen];
+        screen = self.windowController.window.screen ?: screen;
+        offer_display_modes(screen.frame.size, screen.backingScaleFactor);
+    }
     port_set_backbuffer_listener(backbuffer_changed, self.windowController);
 
     /* The window record is only stored by the image; hand it over before the
@@ -439,6 +457,17 @@ static void log_to_file_without_terminal(const char *user) {
     if (freopen(path, "w", stderr)) setvbuf(stderr, NULL, _IOLBF, 0);
 }
 
+/* --tile: "i/n", 1 <= i <= n <= GAME_TILE_MAX. */
+static int parse_tile(const char *text, unsigned *index, unsigned *count) {
+    unsigned i = 0, n = 0;
+    char extra;
+    if (sscanf(text, "%u/%u%c", &i, &n, &extra) != 2) return 0;
+    if (n < 1 || n > GAME_TILE_MAX || i < 1 || i > n) return 0;
+    *index = i;
+    *count = n;
+    return 1;
+}
+
 /* --pad: "off" or 1..8 (the n-th controller connected). */
 static int parse_pad_slot(const char *text, unsigned *slot) {
     if (!strcmp(text, "off")) { *slot = 0; return 1; }
@@ -452,7 +481,7 @@ static int parse_pad_slot(const char *text, unsigned *slot) {
 int main(int argc, char **argv) {
     const char *game = NULL, *user = NULL, *nls = NULL;
     int skip_intro = 0, full_screen = -1;
-    unsigned pad_slot = 1;
+    unsigned pad_slot = 1, tile_index = 0, tile_count = 0;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--game") && i + 1 < argc) game = argv[++i];
         else if (!strcmp(argv[i], "--user") && i + 1 < argc) user = argv[++i];
@@ -462,8 +491,10 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--windowed")) full_screen = 0;
         else if (!strcmp(argv[i], "--online-server") && i + 1 < argc) setenv("PORT_ONLINE_SERVER", argv[++i], 1);
         else if (!strcmp(argv[i], "--pad") && i + 1 < argc && parse_pad_slot(argv[i + 1], &pad_slot)) i++;
+        else if (!strcmp(argv[i], "--tile") && i + 1 < argc && parse_tile(argv[i + 1], &tile_index, &tile_count)) i++;
+        else if (!strcmp(argv[i], "--mute")) setenv("PORT_AUDIO_MUTE", "1", 1);
         else {
-            fprintf(stderr, "usage: %s [--game <game folder>] [--user <dir>] [--nls <c_1252.nls>] [--skip-intro] [--fullscreen | --windowed] [--online-server <host>[:<port>] | off] [--pad <1-8> | off]\n", argv[0]);
+            fprintf(stderr, "usage: %s [--game <game folder>] [--user <dir>] [--nls <c_1252.nls>] [--skip-intro] [--fullscreen | --windowed] [--online-server <host>[:<port>] | off] [--pad <1-8> | off] [--tile <i>/<n>] [--mute]\n", argv[0]);
             return 2;
         }
     }
@@ -508,6 +539,8 @@ int main(int argc, char **argv) {
         delegate.skipIntro = skip_intro != 0;
         delegate.fullScreen = full_screen;
         delegate.padSlot = pad_slot;
+        delegate.tileIndex = tile_index;
+        delegate.tileCount = tile_count;
         delegate.gameRoot = game ? [NSString stringWithUTF8String:game] : choose_game_folder();
         if (!delegate.gameRoot) { fprintf(stderr, "no game folder chosen\n"); return 2; }
         delegate.nlsPath = nls ? [NSString stringWithUTF8String:nls] : find_nls(delegate.userRoot);
