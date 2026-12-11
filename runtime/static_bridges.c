@@ -673,22 +673,27 @@ static int sb_enter_critical_section(const uint32_t *a, uint32_t *r) {
      * handed over. */
     uint32_t entered = 0;
     int rc = gcs_enter(g_mem, GA(0), tid, 1, &entered);
+    if (!rc && entered) st_critical_entered();
     if (rc || entered) return rc;
     int held = st_machine_release();
     rc = gcs_enter(g_mem, GA(0), tid, 0, NULL);
     st_machine_reacquire(held);
+    if (!rc) st_critical_entered();
     return rc;
 }
 static int sb_leave_critical_section(const uint32_t *a, uint32_t *r) {
     (void)r;
     uint32_t tid = 0;
     if (teb_field(0x24, &tid)) return GM_UNCOMMITTED;
-    return gcs_leave(g_mem, GA(0), tid);
+    int rc = gcs_leave(g_mem, GA(0), tid);
+    if (!rc) st_critical_left();
+    return rc;
 }
 static int sb_try_enter_critical_section(const uint32_t *a, uint32_t *r) {
     uint32_t tid = 0, entered = 0;
     if (teb_field(0x24, &tid)) return GM_UNCOMMITTED;
     int rc = gcs_enter(g_mem, GA(0), tid, 1, &entered);
+    if (!rc && entered) st_critical_entered();
     *r = entered;
     return rc;
 }
@@ -1033,6 +1038,7 @@ struct StaticBridge {
     uint8_t cdecl_call;
     StaticBridgeFn fn;
     const void *entry;
+    uint8_t atomic;     /* lock-free user-mode operation: never a reschedule point */
 };
 
 #define SB_MAX 1024u
@@ -1040,7 +1046,11 @@ static StaticBridge g_table[SB_MAX];
 static uint32_t g_table_count;
 
 #define B(dll, name, bytes, fn) \
-    { dll, name, bytes, SB_PLAIN, 0, fn, NULL }
+    { dll, name, bytes, SB_PLAIN, 0, fn, NULL, 0 }
+/* An atomic: on Windows these run in user mode (a locked instruction), so the
+ * import thunk does not hand the machine over after them. */
+#define BA(dll, name, bytes, fn) \
+    { dll, name, bytes, SB_PLAIN, 0, fn, NULL, 1 }
 
 static const StaticBridge g_static[] = {
     /* --- A7 file API (kernel32_file_exports[]) --- */
@@ -1127,17 +1137,17 @@ static const StaticBridge g_static[] = {
     B("kernel32.dll", "MultiByteToWideChar", 24, sb_multi_byte_to_wide_char),
     B("kernel32.dll", "WideCharToMultiByte", 32, sb_wide_char_to_multi_byte),  /* 8 stdcall args = 32 bytes (was 28, under-cleaned esp by 4) */
     /* --- atomics (real __atomic on the guest bytes) --- */
-    B("kernel32.dll", "InterlockedIncrement", 4, sb_interlocked_increment),
-    B("kernel32.dll", "InterlockedDecrement", 4, sb_interlocked_decrement),
-    B("kernel32.dll", "InterlockedExchange", 8, sb_interlocked_exchange),
-    B("kernel32.dll", "InterlockedExchangeAdd", 8, sb_interlocked_exchange_add),
-    B("kernel32.dll", "InterlockedCompareExchange", 12, sb_interlocked_compare_exchange),
-    B("kernel32.dll", "InterlockedOr", 8, sb_interlocked_or),
-    B("kernel32.dll", "InterlockedAnd", 8, sb_interlocked_and),
-    B("kernel32.dll", "InterlockedXor", 8, sb_interlocked_xor),
-    B("kernel32.dll", "InterlockedIncrement64", 4, sb_interlocked_increment64),
-    B("kernel32.dll", "InterlockedDecrement64", 4, sb_interlocked_decrement64),
-    B("kernel32.dll", "InterlockedExchange64", 12, sb_interlocked_exchange64),
+    BA("kernel32.dll", "InterlockedIncrement", 4, sb_interlocked_increment),
+    BA("kernel32.dll", "InterlockedDecrement", 4, sb_interlocked_decrement),
+    BA("kernel32.dll", "InterlockedExchange", 8, sb_interlocked_exchange),
+    BA("kernel32.dll", "InterlockedExchangeAdd", 8, sb_interlocked_exchange_add),
+    BA("kernel32.dll", "InterlockedCompareExchange", 12, sb_interlocked_compare_exchange),
+    BA("kernel32.dll", "InterlockedOr", 8, sb_interlocked_or),
+    BA("kernel32.dll", "InterlockedAnd", 8, sb_interlocked_and),
+    BA("kernel32.dll", "InterlockedXor", 8, sb_interlocked_xor),
+    BA("kernel32.dll", "InterlockedIncrement64", 4, sb_interlocked_increment64),
+    BA("kernel32.dll", "InterlockedDecrement64", 4, sb_interlocked_decrement64),
+    BA("kernel32.dll", "InterlockedExchange64", 12, sb_interlocked_exchange64),
     /* --- A6 sync objects (gso_exports[]) --- */
     B("kernel32.dll", "CreateEventA", 16, sb_create_event),
     B("kernel32.dll", "CreateEventW", 16, sb_create_event_w),
@@ -1423,6 +1433,7 @@ const char *sb_dll(const StaticBridge *b) { return b ? b->dll : NULL; }
 const char *sb_name(const StaticBridge *b) { return b ? b->name : NULL; }
 uint32_t sb_argbytes(const StaticBridge *b) { return b ? b->argbytes : 0; }
 int sb_cdecl(const StaticBridge *b) { return b ? b->cdecl_call : 0; }
+int sb_reschedules(const StaticBridge *b) { return !b || !b->atomic; }
 
 /* ------------------------------------------------------------------ */
 /* invocation                                                          */

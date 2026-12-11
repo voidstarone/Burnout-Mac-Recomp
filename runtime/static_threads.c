@@ -124,6 +124,44 @@ static void st_note_background_since(void) {
 static RECOMP_TLS int st_machine_depth;
 static RECOMP_TLS StWaiter st_waiter;
 
+/* A holder of a guest critical section is not pre-empted.
+ *
+ * On Windows a thread that wakes while another holds a lock runs on another
+ * core, and the holder leaves the lock a few microseconds later. Here the
+ * woken thread takes the one guest CPU from the holder at its next API call,
+ * often inside the lock. Code that only TRIES the lock then gives up: DirtySock's
+ * receive callback (0x00864FF0) skips the datagram, which then waits up to
+ * 100 ms for the main thread's idle callback, and online players were kicked
+ * for a poor connection (docs/ONLINE-PROGRESS.md). So while the running thread
+ * holds a critical section, a hand-over is held back until it leaves the last
+ * one (the LeaveCriticalSection return is an API call, where it then yields),
+ * for at most st_lock_defer_ns per hold so a long-held section cannot starve
+ * the others. PORT_LOCK_DEFER_US=<microseconds> (default 1000; 0 = off). */
+static RECOMP_TLS int st_critical_depth;
+static RECOMP_TLS long long st_defer_since;     /* first held-back hand-over, 0 = none */
+static long long st_lock_defer_ns = -1;
+
+void st_critical_entered(void) { st_critical_depth++; }
+void st_critical_left(void) {
+    if (st_critical_depth > 0 && --st_critical_depth == 0) st_defer_since = 0;
+}
+static long long st_lock_defer_limit(void) {
+    if (st_lock_defer_ns < 0) {
+        const char *text = getenv("PORT_LOCK_DEFER_US");
+        st_lock_defer_ns = (text && *text ? atoll(text) : 1000ll) * 1000ll;
+        if (st_lock_defer_ns < 0) st_lock_defer_ns = 0;
+    }
+    return st_lock_defer_ns;
+}
+/* 1: the running thread holds a critical section and keeps the machine. */
+static int st_hold_for_lock_holder(void) {
+    long long limit = st_lock_defer_limit();
+    if (st_critical_depth <= 0 || !limit) return 0;
+    long long now = st_now_ns();
+    if (!st_defer_since) st_defer_since = now;
+    return now - st_defer_since < limit;
+}
+
 /* Statistics for the profiler (runtime/port_prof.c). */
 static _Atomic uint64_t st_machine_acquired, st_machine_contended, st_machine_wait_ns;
 void st_machine_stats(uint64_t *acquired, uint64_t *contended, uint64_t *wait_ns) {
@@ -291,6 +329,7 @@ int st_machine_switch(void) {
  * two loads. */
 void st_machine_yield(void) {
     if (st_machine_depth <= 0 || !atomic_load_explicit(&st_waiters, memory_order_relaxed)) return;
+    if (st_hold_for_lock_holder()) return;
     int preempted = atomic_load_explicit(&st_preempt, memory_order_relaxed);
     if (!preempted) {
         struct timespec now;
@@ -306,6 +345,7 @@ void st_machine_yield(void) {
     }
     int depth = st_machine_depth;
     st_machine_depth = 0;
+    st_defer_since = 0;                 /* a later hand-over may be held back afresh */
     st_machine_give();
     st_machine_take(0, preempted);      /* pre-empted: ahead of the yielders; slice over: to the back */
     st_machine_depth = depth;

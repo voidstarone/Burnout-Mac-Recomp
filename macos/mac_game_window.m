@@ -125,12 +125,13 @@ NSRect GameTileFrame(NSScreen *screen, unsigned index, unsigned count) {
     NSRect area = screen.frame;
     if (@available(macOS 12.0, *)) area.size.height -= screen.safeAreaInsets.top;
     if (count == 1) return area;
-    CGFloat halfW = floor(area.size.width / 2), halfH = floor(area.size.height / 2);
-    CGFloat top = area.origin.y + area.size.height - halfH;    /* Cocoa: y grows upwards */
-    if (count == 2)
-        return NSMakeRect(area.origin.x, index == 1 ? top : area.origin.y, area.size.width, halfH);
-    unsigned column = (index - 1) % 2, row = (index - 1) / 2;
-    return NSMakeRect(area.origin.x + column * halfW, row == 0 ? top : area.origin.y, halfW, halfH);
+    /* Two rows: halves on top of each other for 2, else ceil(count / 2) columns. */
+    unsigned rows = 2, columns = count == 2 ? 1 : (count + 1) / 2;
+    CGFloat width = floor(area.size.width / columns), height = floor(area.size.height / rows);
+    unsigned column = (index - 1) % columns, row = (index - 1) / columns;
+    /* Cocoa: y grows upwards, row 0 is the top one. */
+    CGFloat y = area.origin.y + area.size.height - (row + 1) * height;
+    return NSMakeRect(area.origin.x + column * width, y, width, height);
 }
 
 @implementation GameWindowController {

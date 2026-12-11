@@ -107,6 +107,9 @@ const char *sb_name(const StaticBridge *b);
 uint32_t sb_argbytes(const StaticBridge *b);
 /* 1 when the callee does not pop (__cdecl: the seven CRT tables). */
 int sb_cdecl(const StaticBridge *b);
+/* 0 for bridges that are never a reschedule point (the Interlocked atomics):
+ * the import thunk does not hand the machine over after them. */
+int sb_reschedules(const StaticBridge *b);
 
 /* Invoke one bridge.
  *   esp    guest stack pointer of the call site: [esp] is the return address,

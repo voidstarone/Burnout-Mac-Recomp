@@ -59,12 +59,13 @@ typedef struct MacNativeWindow {
 BOOL GameWindowPrefersFullScreen(void);
 
 /* Most copies one screen is split into. */
-#define GAME_TILE_MAX 4
+#define GAME_TILE_MAX 8
 
 /* Tile `index` (1-based) of `count` (1..GAME_TILE_MAX) on `screen`: the whole
  * screen below the camera housing for 1, top and bottom halves for 2 (wide
- * halves fit a 16:9 picture better than tall ones), quarters for 3 and 4
- * (left to right, top row first). NSZeroRect when out of range. */
+ * halves fit a 16:9 picture better than tall ones), otherwise two rows of
+ * ceil(count / 2) columns: 2x2 for 3-4, 3x2 for 5-6, 4x2 for 7-8 (left to
+ * right, top row first). NSZeroRect when out of range. */
 NSRect GameTileFrame(NSScreen *screen, unsigned index, unsigned count);
 
 /* Resolutions for an area of `points` at `scale` pixels per point (a

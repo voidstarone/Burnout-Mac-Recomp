@@ -146,7 +146,7 @@ impl std::error::Error for AccountError {}
 pub struct CompanionSlot(u8);
 
 impl CompanionSlot {
-    pub const LAST: u8 = 4;
+    pub const LAST: u8 = 8;
 
     pub fn new(player: u8) -> Option<Self> {
         (2..=Self::LAST).contains(&player).then_some(Self(player))
@@ -606,7 +606,7 @@ mod tests {
         assert!(matches!(store.companion(UserId::new(99).unwrap(), two), Err(AccountError::NotAnOwner)));
         assert_eq!(store.verify(&first.name, &password(b"pw")), None);
         assert_eq!(CompanionSlot::new(1), None);
-        assert_eq!(CompanionSlot::new(5), None);
+        assert_eq!(CompanionSlot::new(9), None);
     }
 
     #[test]
@@ -630,7 +630,7 @@ mod tests {
         assert_eq!(reopened.companion(owner, CompanionSlot::new(2).unwrap()).unwrap(), companion);
         assert_eq!(reopened.len(), 2);
         let text = fs::read_to_string(&path).unwrap();
-        for bad in ["companion=1/5", "companion=x/2", "friend=1/2", "companion=1/2 extra"] {
+        for bad in ["companion=1/9", "companion=x/2", "friend=1/2", "companion=1/2 extra"] {
             fs::write(&path, text.replace("companion=1/2", bad)).unwrap();
             assert!(MemoryAccounts::open(FixedEntropy(9), &path).is_err(), "{bad}");
         }

@@ -12,8 +12,9 @@ Status (December 2026):
 |---|---|
 | Several copies on one Mac (`--user`) | works |
 | Game controllers on macOS (`--pad`) | works (tested with a DualSense) |
-| Borderless tiles, 2 to 4 players (`--tile`) | works; frame rate was fine with 2 copies |
-| Sound from player 1 only (`--mute`) | works |
+| Borderless tiles, 2 to 8 players (`--tile`) | works; frame rate was fine with 2 copies |
+| Music from player 1 only, effects from all (`--music-off`) | built, not yet heard |
+| Radio DJ from player 1 only (`--tips-off`) | built, not yet heard |
 | Launcher (`macos/splitscreen.sh`) | works |
 | Extra players get player 1's save (cars, progress) | launcher copies it at every start |
 | Extra players sign in by themselves (companion accounts) | built; needs the server from December 2026 or later |
@@ -25,7 +26,7 @@ Until the peer connection works, each player drives alone in the same game.
 ## Quick start
 
 ```sh
-macos/splitscreen.sh 2 --game "<game folder>"                                # 2 to 4 players, local server
+macos/splitscreen.sh 2 --game "<game folder>"                                # 2 to 8 players, local server
 macos/splitscreen.sh --server burnout.ratbum.com 2 --game "<game folder>"   # a remote server
 ```
 
@@ -68,12 +69,12 @@ ask for its companion login again (see [Logins](#logins)).
 
 Any other `burnout-mac` options (`--game`, `--skip-intro`,
 `--online-server`, `--nls`) are passed to every copy. `--user`, `--pad`,
-`--tile` and `--mute` are set per copy by the script and refused on its
-command line.
+`--tile`, `--music-off` and `--tips-off` are set per copy by the script and
+refused on its command line.
 
 ## What each copy gets
 
-| | Player 1 | Player *i* (2 to 4) |
+| | Player 1 | Player *i* (2 to 8) |
 |---|---|---|
 | User folder | `~/Library/Application Support/BurnoutPR` (your normal one) | `~/Library/Application Support/BurnoutPR-p<i>` |
 | Save (`Profile.BurnoutParadiseSave`: cars, progress, licence) | your own | a copy of player 1's, made at every start |
@@ -82,7 +83,8 @@ command line.
 | Controls | yours | a copy of player 1's `controls.ini`, made once if the folder has none |
 | Controller | `--pad 1` | `--pad <i>` |
 | Window | `--tile 1/<n>` | `--tile <i>/<n>` |
-| Sound | on | `--mute` |
+| Music | on | off at start (`--music-off`); effects on |
+| Tips (the radio DJ) | as saved | off at start (`--tips-off`) |
 | Log | `BurnoutPR/port.log` | `BurnoutPR-p<i>/port.log` |
 
 The script starts the copies 4 seconds apart so that they don't all load at
@@ -135,7 +137,9 @@ companion.
 |---|---|
 | 2 | top half, bottom half |
 | 3 | quarters: top left, top right, bottom left (bottom right stays empty) |
-| 4 | quarters: top left, top right, bottom left, bottom right |
+| 4 | 2x2 grid: top left, top right, bottom left, bottom right |
+| 5-6 | 3x2 grid, left to right, top row first |
+| 7-8 | 4x2 grid: 1 2 3 4 on top, 5 6 7 8 below |
 
 Two players get wide halves rather than tall ones because a 16:9 picture
 fills more of a wide half.
@@ -189,13 +193,15 @@ The launcher only puts together these `burnout-mac` options:
 |---|---|
 | `--user <dir>` | user folder: save, sign-in, caches, log |
 | `--pad <1-8>` \| `off` | which controller this copy reads (default 1); `off` reads none |
-| `--tile <i>/<n>` | borderless window on part *i* of the screen split *n* ways (*n* up to 4) |
+| `--tile <i>/<n>` | borderless window on part *i* of the screen split *n* ways (*n* up to 8) |
 | `--mute` | the mixer still runs (so the game's timing is unchanged) but plays silence; same as `PORT_AUDIO_MUTE=1` |
+| `--music-off` | the music volume loaded from the profile is 0, other sound as saved; the options menu can raise it; same as `PORT_MUSIC_OFF=1` (port patch music-off) |
+| `--tips-off` | the Tips option loaded from the profile is off, so the radio DJ is quiet; the options menu can turn it on; same as `PORT_TIPS_OFF=1` (port patch tips-off) |
 
 ```sh
 out/macos/burnout-mac --game "<game folder>" --pad 1 --tile 1/2 &
 out/macos/burnout-mac --game "<game folder>" --user "$HOME/Library/Application Support/BurnoutPR-p2" \
-  --pad 2 --tile 2/2 --mute &
+  --pad 2 --tile 2/2 --music-off --tips-off &
 ```
 
 ## Troubleshooting
@@ -216,7 +222,7 @@ out/macos/burnout-mac --game "<game folder>" --user "$HOME/Library/Application S
 |---|---|
 | `macos/mac_gamepad.m` | GameController framework reader: picks pad *n*, reads it in the background, feeds `port_set_gamepad_state` (the game's XInput pad 0) |
 | `macos/mac_game_window.m` | `GameTileFrame` (tile geometry), the borderless `GameTileWindow`, `GameDisplayModes` for a screen or a tile |
-| `macos/mac_host.m` | `--pad`, `--tile`, `--mute`; hides menu bar and Dock for tiles; offers the tile size as the desktop |
+| `macos/mac_host.m` | `--pad`, `--tile`, `--mute`, `--music-off`, `--tips-off`; hides menu bar and Dock for tiles; offers the tile size as the desktop |
 | `macos/mac_audio_out.c` | `PORT_AUDIO_MUTE` |
 | `macos/splitscreen.sh` | the launcher; copies player 1's save, writes companion requests |
 | `server/src/accounts.rs` | companion accounts (`AccountStore::companion`, `CompanionSlot`) |

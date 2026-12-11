@@ -66,6 +66,11 @@ int st_machine_switch(void);
 /* Non-zero while a thread that woke from a wait is queued ahead of the
  * running one (cheap; the import thunk yields on it). */
 int st_machine_preempt_pending(void);
+/* The critical-section bridges report each successful enter (including a
+ * recursive one) and leave of the calling thread: while it holds one, other
+ * threads do not pre-empt it (bounded; PORT_LOCK_DEFER_US). */
+void st_critical_entered(void);
+void st_critical_left(void);
 
 /* ---- process context the launcher needs ---- */
 /* Must be called once before any guest thread is started. `tls_template` is the

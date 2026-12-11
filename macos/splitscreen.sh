@@ -1,13 +1,15 @@
 #!/bin/sh
 # Several copies of the macOS port on one screen, one controller each.
 #
-#   macos/splitscreen.sh [--server local|<host>] [--new-logins] <2-4> [burnout-mac options...]
+#   macos/splitscreen.sh [--server local|<host>] [--new-logins] <2-8> [burnout-mac options...]
 #   e.g. macos/splitscreen.sh 2 --game "<game folder>" --skip-intro
 #
-# Copy i gets tile i of the screen (--tile i/n: halves for 2, quarters for 3
-# and 4), controller i (--pad i) and its own user folder: copy 1 your normal
-# one, copy i ~/Library/Application Support/BurnoutPR-p<i>. Only copy 1 plays
-# sound. Each copy logs to <user folder>/port.log.
+# Copy i gets tile i of the screen (--tile i/n: halves for 2, a 2x2 grid for
+# 3-4, 3x2 for 5-6, 4x2 for 7-8), controller i (--pad i) and its own user
+# folder: copy 1 your normal one, copy i
+# ~/Library/Application Support/BurnoutPR-p<i>. Only copy 1 plays music: the
+# others start with the music volume at 0 (--music-off) and the Tips option
+# off, which quiets the radio DJ (--tips-off); they keep their sound effects. Each copy logs to <user folder>/port.log.
 #
 # Server: by default (--server local) every copy plays on a server on this
 # Mac. The script starts server/target/release/paradise-server with the
@@ -43,7 +45,7 @@
 set -eu
 
 usage() {
-    echo "usage: $0 [--server local|<host>] [--new-logins] <2-4> [burnout-mac options...]" >&2
+    echo "usage: $0 [--server local|<host>] [--new-logins] <2-8> [burnout-mac options...]" >&2
     exit 2
 }
 new_logins=0
@@ -58,10 +60,10 @@ done
 [ $# -ge 1 ] || usage
 count=$1
 shift
-case $count in 2|3|4) ;; *) usage ;; esac
+case $count in [2-8]) ;; *) usage ;; esac
 for arg in "$@"; do
     case $arg in
-        --user|--pad|--tile|--mute) echo "$0: $arg is set per copy by this script" >&2; exit 2 ;;
+        --user|--pad|--tile|--music-off|--tips-off) echo "$0: $arg is set per copy by this script" >&2; exit 2 ;;
         --online-server) echo "$0: use --server before the player count" >&2; exit 2 ;;
     esac
 done
@@ -213,7 +215,7 @@ start_player() {
     if [ "$player" -eq 1 ]; then
         "$exe" --user "$user" --online-server "$server_address" --pad 1 --tile "1/$count" "$@" >/dev/null 2>&1 &
     else
-        "$exe" --user "$user" --online-server "$server_address" --pad "$player" --tile "$player/$count" --mute "$@" >/dev/null 2>&1 &
+        "$exe" --user "$user" --online-server "$server_address" --pad "$player" --tile "$player/$count" --music-off --tips-off "$@" >/dev/null 2>&1 &
     fi
     pids="$pids $!"
     echo "player $player: pid $!, log $user/port.log"

@@ -1045,8 +1045,13 @@ static void static_import_thunk(void) {
     g_next = ret_va;                /* a bridge may have run guest code meanwhile */
     /* An API call is where a uniprocessor reschedules: if this call (SetEvent,
      * ReleaseSemaphore, LeaveCriticalSection ...) or anything else made a
-     * waiting thread ready, it runs now. The CPU state is complete here. */
-    if (st_machine_preempt_pending()) st_machine_yield();
+     * waiting thread ready, it runs now. The CPU state is complete here.
+     * Not after an atomic (InterlockedExchange ...): on Windows that is a
+     * locked instruction, and code that builds a lock from one (DirtySock's
+     * NetCrit sets its busy flag with it, then enters a critical section)
+     * would otherwise be pre-empted with the flag set and the section not
+     * yet entered. */
+    if (st_machine_preempt_pending() && sb_reschedules(im->bridge)) st_machine_yield();
     if (trace_api >= 2)
         fprintf(stderr, "PORT_API_RET #%llu %s!%s -> eax=0x%08X\n", (unsigned long long)api_calls, im->dll, im->name, g_eax);
 }
@@ -1254,7 +1259,10 @@ static void static_dinput_thunk(void);
 static void static_wbem_thunk(void);
 static void static_webcam_thunk(void);
 extern int port_skip_online_login, port_skip_online_args, port_skip_online_keep;
-extern int port_skip_online_error, port_auto_confirm_frames;
+extern int port_skip_online_error, port_auto_confirm_frames, port_no_lag_kick, port_no_link_timeout, port_music_off, port_tips_off;
+extern int port_realtime_ticks_enabled;         /* runtime/port_realtime.c */
+int port_link_timeout_keeps(void);              /* no-link-timeout: logs a drop, 1 = keep */
+uint32_t port_realtime_ticks(int hz);
 void port_auto_confirm(unsigned frames);
 int port_added_vehicles(const uint32_t **ids);
 int port_is_added_vehicle(uint32_t lo, uint32_t hi);
@@ -1267,6 +1275,10 @@ static const uint32_t g_ub_override_vas[] = {
     0x0050C280u, /* grant-added-vehicles, own-dlc-car-packs */
     0x0050BE90u, /* dlc-cars-on-licence (after a licence rank-up) */
     0x006FC030u, /* added-vehicles-no-pack */
+    0x00800F40u, /* no-lag-kick */
+    0x0085B680u, /* no-link-timeout (when called from 0x0085C443) */
+    0x0062ADF0u, /* music-off, tips-off */
+    0x0051B180u, /* realtime-ticks */
     PWC_OPEN_VA, /* webcam: open the platform camera (runtime/port_webcam.h) */
     PWC_GET_FRAME_VA, /* webcam: copy the newest camera frame */
 };
@@ -1293,8 +1305,9 @@ int ub_machine_yield(void) {
 
 /* PORT_HOOK_VAS=<va>[,<va>...] (debugging, at most 32): the JIT calls
  * recomp_hook before each listed guest instruction (registers flushed),
- * which prints PORT_HOOK with the registers and the first dwords at eax,
- * esi and PORT_HOOK_MEM=<va> if set. Hooks change the JIT cache key, so a hooked run compiles afresh. */
+ * which prints PORT_HOOK with the registers, the first dwords at eax,
+ * esi and PORT_HOOK_MEM=<va> if set, and the stack words that point into
+ * code (likely return addresses: a rough call stack). Hooks change the JIT cache key, so a hooked run compiles afresh. */
 static uint32_t g_hook_vas[32];
 static uint32_t g_hook_count;
 static void hook_vas_from_env(void) {
@@ -1323,6 +1336,14 @@ void recomp_hook(uint32_t va) {
     static int mem_read; static uint32_t mem_va;
     if (!mem_read) { const char *m = getenv("PORT_HOOK_MEM"); mem_va = m ? (uint32_t)strtoul(m, NULL, 16) : 0; mem_read = 1; }
     if (mem_va) hook_words("mem", mem_va);
+    /* Likely return addresses: stack words that point into the code
+     * section (0x00401000..0x00A2F000), from esp up, at most 12. */
+    fprintf(stderr, " [stack-code]");
+    for (uint32_t i = 0, shown = 0; i < 256 && shown < 12; i++) {
+        uint32_t v;
+        if (gm_read(g_mem, g_esp + i * 4, &v, 4) != GM_OK) break;
+        if (v >= 0x00401000u && v < 0x00A2F000u) { fprintf(stderr, " +%X:%08X", i * 4, v); shown++; }
+    }
     fprintf(stderr, "\n");
 }
 
@@ -1443,6 +1464,28 @@ int ub_jit_try_host(uint32_t va, uint32_t expected_ret, uint32_t *next_va, int *
     if (va == 0x0050BE90u) {
         port_dlc_licence_changed(g_esi);   /* dlc-cars-on-licence */
         return 0; /* run original body of 0x0050BE90 */
+    }
+    if (va == 0x0051B180u && port_realtime_ticks_enabled) {   /* realtime-ticks: the frame's tick count from wall time */
+        extern int port_sim_hz;
+        MEM32(g_eax + 0x9F6E68u) = port_realtime_ticks(port_sim_hz);
+        return 0;                           /* run the original tick loop */
+    }
+    if (va == 0x0062ADF0u && (port_music_off || port_tips_off)) {   /* music-off, tips-off: edi = the loaded profile */
+        if (port_music_off) MEM32(g_edi + 0x7360u) = 0u;
+        if (port_tips_off) MEM8(g_edi + 0x7371u) = 0u;
+        return 0;                           /* run the original check of the profile */
+    }
+    if (va == 0x0085B680u && MEM32(g_esp) == 0x0085C448u && port_link_timeout_keeps()) {   /* no-link-timeout */
+        *next_va = MEM32(g_esp);
+        g_esp += 4u;                        /* cdecl: the caller pops the arguments */
+        return 1;
+    }
+    if (va == 0x00800F40u && port_no_lag_kick && MEM32(g_esp + 8u) == 4u) {   /* no-lag-kick */
+        fprintf(stderr, "PORT_NOTE session host's kick of '%.32s' for a poor connection (reason 4) left out\n",
+                MEM32(g_esp + 4u) ? (const char *)g_flat + MEM32(g_esp + 4u) : "?");
+        *next_va = MEM32(g_esp);
+        g_esp += 12u;                       /* ret 8 */
+        return 1;
     }
     if (va == PWC_OPEN_VA || va == PWC_GET_FRAME_VA)
         return port_webcam_hook(va, next_va, abandoned);
@@ -2005,15 +2048,60 @@ static void *game_watch_thread(void *arg) {
  * +0xF4/+0xF8 last send/receive times, and the receive ring: +0xAC entry
  * size, +0xB0 ring size, +0xB4 write and +0xB8 read offsets (the link's
  * Recv, 0x865BB0, advances read; a full ring drops data unacknowledged,
- * 0x864520), +0xC0 next reliable seq expected, +0xC4 next unreliable. */
+ * 0x864520), +0xC0 next reliable seq expected, +0xC4 next unreliable.
+ * Once a second it also prints each link's queue depths (PORT_COMM_QUEUE):
+ * the send ring of unacknowledged reliable packets (+0xD0 entry size, +0xD4
+ * ring size, +0xD8 write, +0xDC read offsets; CommUDPSend 0x00865940 refuses
+ * every send when it is full) and the receive ring the game has not read. */
+/* The DirtySock NetGameLink over a CommUDP link: the record whose first
+ * word points at the link and whose +0x1AC is its input buffer (input
+ * 0x00866680: +0x1B0 bytes buffered, +0x1B4 capacity; +0x20 smoothed round
+ * trip in ms, +0x24 its deviation, +0x30 their sum). Found once by searching
+ * guest memory; 0 when there is none yet. */
+static uint32_t game_link_of(uint32_t link) {
+    enum { kCache = 16 };
+    static uint32_t links[kCache], found[kCache];
+    for (int i = 0; i < kCache; i++) if (links[i] == link && found[i] && qos_rd(found[i]) == link) return found[i];
+    uint8_t key[4]; memcpy(key, &link, 4);
+    const uint8_t *base = g_flat + 0x00400000u, *end = g_flat + 0x60000000u - 0x200u, *at = base;
+    uint32_t hit = 0;
+    while (at < end && (at = memmem(at, (size_t)(end - at), key, 4))) {
+        uint32_t va = (uint32_t)(at - g_flat);
+        if (!(va & 3u) && heap_ptr(qos_rd(va + 0x1acu)) && qos_rd(va + 0x1b4u) && qos_rd(va + 0x1b4u) < 0x100000u &&
+            qos_rd(va + 0x1b0u) <= qos_rd(va + 0x1b4u)) { hit = va; break; }
+        at++;
+    }
+    if (!hit) return 0;
+    for (int i = 0; i < kCache; i++) if (!links[i] || links[i] == link) { links[i] = link; found[i] = hit; break; }
+    return hit;
+}
+static uint32_t ring_entries(uint32_t entry, uint32_t size, uint32_t write, uint32_t read) {
+    if (!entry || !size || write >= size || read >= size) return 0xFFFFFFFFu;
+    return ((write + size - read) % size) / entry;
+}
 static void *comm_watch_thread(void *arg) {
     (void)arg;
     enum { kMax = 16, kWords = 16 };
     uint32_t links[kMax], last[kMax][kWords];
     memset(last, 0xff, sizeof last);
-    for (;;) {
+    for (unsigned tick = 1;; tick++) {
         usleep(20000);
         if (!g_flat) continue;
+        if (tick % 50 == 0) {
+            char line[2048]; int used = snprintf(line, sizeof line, "PORT_COMM_QUEUE wall=%lld", (long long)time(NULL));
+            uint32_t n = 0;
+            for (uint32_t link = qos_rd(0x010f80b4u); link && heap_ptr(link) && n < kMax && used < (int)sizeof line - 80; link = qos_rd(link + 0x84u), n++) {
+                uint32_t send_q = ring_entries(qos_rd(link + 0xd0u), qos_rd(link + 0xd4u), qos_rd(link + 0xd8u), qos_rd(link + 0xdcu));
+                uint32_t recv_q = ring_entries(qos_rd(link + 0xacu), qos_rd(link + 0xb0u), qos_rd(link + 0xb4u), qos_rd(link + 0xb8u));
+                used += snprintf(line + used, sizeof line - used, " peer=%08X state=%u send_q=%d/%u recv_q=%d/%u", qos_rd(link + 0xa8u), qos_rd(link + 0x9cu),
+                                 (int)send_q, qos_rd(link + 0xd0u) ? qos_rd(link + 0xd4u) / qos_rd(link + 0xd0u) : 0u,
+                                 (int)recv_q, qos_rd(link + 0xacu) ? qos_rd(link + 0xb0u) / qos_rd(link + 0xacu) : 0u);
+                uint32_t game = qos_rd(link + 0x9cu) == 4u ? game_link_of(link) : 0u;
+                if (game) used += snprintf(line + used, sizeof line - used, " rtt=%dms dev=%d in_buf=%u/%u",
+                                           (int)qos_rd(game + 0x20u), (int)qos_rd(game + 0x24u), qos_rd(game + 0x1b0u), qos_rd(game + 0x1b4u));
+            }
+            if (n) fprintf(stderr, "%s\n", line);
+        }
         uint32_t count = 0;
         for (uint32_t link = qos_rd(0x010f80b4u); link && heap_ptr(link) && count < kMax; link = qos_rd(link + 0x84u)) links[count++] = link;
         for (uint32_t i = 0; i < count; i++) {
@@ -2105,6 +2193,38 @@ int port_skip_online_args = 0;
 int port_skip_online_keep = 0;
 /* Port patch skip-online-error: no "Connection Problem" dialog (PORT_ONLINE_ERROR=1 shows it). */
 int port_skip_online_error = 1;
+/* Port patch no-link-timeout: a connection whose link is up is not dropped
+ * when no packet arrived for its time limit. On with a loopback online
+ * server (split screen); PORT_LINK_TIMEOUT=1 keeps the limit, =0 drops it
+ * for any server. */
+int port_no_link_timeout = 0;
+
+/* Port patch no-link-timeout, at 0x0085B680 called from 0x0085C443: the
+ * connection update drops connection esi because its game link is down or
+ * silent. There eax = the link's status (0x00866D90: +0x00 now, +0x20 last
+ * input tick, byte +0x59 link up) and ebx = the connection's settings
+ * (+0x168 silence limit, ms). Logs why; returns 1 to keep the connection. */
+int port_link_timeout_keeps(void) {
+    uint32_t status = g_eax;
+    int up = MEM8(status + 0x59u) != 0;
+    uint32_t silent = MEM32(status) - MEM32(status + 0x20u), limit = MEM32(g_ebx + 0x168u);
+    int keep = port_no_link_timeout && up;
+    static unsigned logged;
+    if (logged < 50u || logged % 1000u == 0)
+        fprintf(stderr, "PORT_NOTE connection %08X drop: link %s, silent %u ms, limit %u ms; %s\n",
+                g_esi, up ? "up" : "down", silent, limit, keep ? "kept (no-link-timeout)" : "dropped");
+    logged++;
+    return keep;
+}
+/* Port patch no-lag-kick: the session host does not kick players for a poor
+ * connection (PORT_LAG_KICK=1 lets it). */
+int port_no_lag_kick = 1;
+/* Port patch music-off: the music volume read from the profile is 0
+ * (PORT_MUSIC_OFF=1, --music-off; extra split-screen players). */
+int port_music_off = 0;
+/* Port patch tips-off: the "Tips" option read from the profile is off
+ * (PORT_TIPS_OFF=1, --tips-off; extra split-screen players). */
+int port_tips_off = 0;
 /* Frames after the dialog opened when the port presses OK (PORT_AUTO_CONFIRM_FRAMES). */
 int port_auto_confirm_frames = 100;   /* at 60 Hz; the dialog took input after 60-120 frames on the host */
 /* Simulation and frame rate (port patch sim-rate): 60 (the game's) or 120,
@@ -2814,6 +2934,31 @@ static int setup_process(const char *game_root, const char *user_root,
         extern int port_auto_confirm_frames;
         const char *frames = getenv("PORT_AUTO_CONFIRM_FRAMES");
         if (frames) port_auto_confirm_frames = atoi(frames);
+    }
+    {   /* tools/port_patches.py realtime-ticks: PORT_REALTIME_TICKS=1 (runtime/port_realtime.c). */
+        const char *ticks = getenv("PORT_REALTIME_TICKS");
+        port_realtime_ticks_enabled = ticks && ticks[0] == '1';
+    }
+    {   /* tools/port_patches.py music-off: PORT_MUSIC_OFF=1 starts with the music volume at 0. */
+        const char *music = getenv("PORT_MUSIC_OFF");
+        port_music_off = music && music[0] == '1';
+    }
+    {   /* tools/port_patches.py tips-off: PORT_TIPS_OFF=1 starts with the Tips option off. */
+        const char *tips = getenv("PORT_TIPS_OFF");
+        port_tips_off = tips && tips[0] == '1';
+    }
+    {   /* tools/port_patches.py no-link-timeout: on for a server on this machine. */
+        extern int port_no_link_timeout;
+        const char *limit = getenv("PORT_LINK_TIMEOUT");
+        const char *server = port_online_server();
+        int local = server && (!strncmp(server, "127.", 4) || !strcmp(server, "localhost") || !strcmp(server, "::1"));
+        port_no_link_timeout = limit && *limit ? limit[0] == '0' : local;
+        if (port_no_link_timeout) fprintf(stderr, "PORT_NOTE no-link-timeout: silent links stay connected\n");
+    }
+    {   /* tools/port_patches.py no-lag-kick: PORT_LAG_KICK=1 restores the host's kicks for a poor connection. */
+        extern int port_no_lag_kick;
+        const char *lag = getenv("PORT_LAG_KICK");
+        port_no_lag_kick = !(lag && lag[0] == '1');
     }
     {   /* tools/port_patches.py sim-rate: PORT_SIM_HZ=120 runs the game at 120
          * frames and simulation steps per second. */

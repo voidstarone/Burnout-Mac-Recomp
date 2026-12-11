@@ -1180,7 +1180,7 @@ SKU=PC\nSLUS=07604772/US\nSDKVERS=6.4.0.0\nBUILDDATE=\"Feb  2 2009\"\n\0";
             Credentials::Companion { owner_token: LoginToken::parse(hex.as_bytes()).unwrap(), slot: CompanionSlot::new(3).unwrap() }
         );
         assert!(!format!("{request:?}").contains("cdcd"), "Debug must not show the token");
-        for bad in [format!("{hex}-1"), format!("{hex}-5"), format!("{hex}-x"), format!("{hex}2"), format!("{hex}--2"), "ab-2".into()] {
+        for bad in [format!("{hex}-1"), format!("{hex}-9"), format!("{hex}-x"), format!("{hex}2"), format!("{hex}--2"), "ab-2".into()] {
             assert_eq!(parse(&bad), Err(MessageError::BadField("TOKEN")), "{bad}");
         }
     }

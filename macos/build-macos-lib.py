@@ -126,8 +126,15 @@ r = subprocess.run([CC, '-O2', '-fobjc-arc', '-std=gnu11', *COMMON, *INC, '-I', 
 if r.returncode:
     print('FAIL mac_gamepad.m', r.stderr[-1500:]); sys.exit(1)
 
+game_mode_obj = OUT / 'obj' / 'mac_game_mode.o'
+r = subprocess.run([CC, '-O2', '-std=gnu11', *COMMON, '-I', str(ROOT / 'macos'),
+                    '-c', str(ROOT / 'macos' / 'mac_game_mode.c'), '-o', str(game_mode_obj)],
+                   capture_output=True, text=True)
+if r.returncode:
+    print('FAIL mac_game_mode.c', r.stderr[-1500:]); sys.exit(1)
+
 exe = OUT / 'burnout-mac'
-(OUT / 'link.rsp').write_text('\n'.join(str(o) for o in objs + [host_obj, camera_obj, window_obj, tunnel_obj, gamepad_obj]))
+(OUT / 'link.rsp').write_text('\n'.join(str(o) for o in objs + [host_obj, camera_obj, window_obj, tunnel_obj, gamepad_obj, game_mode_obj]))
 r = subprocess.run([CXX, '-o', str(exe), f'@{OUT / "link.rsp"}', str(args.jit_lib.resolve()), *EXTRA_LIBS,
                     '-framework', 'Cocoa', '-framework', 'Metal', '-framework', 'QuartzCore',
                     '-framework', 'CoreAudio', '-framework', 'AudioToolbox',

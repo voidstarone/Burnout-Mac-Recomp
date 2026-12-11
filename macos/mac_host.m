@@ -25,6 +25,7 @@
 #include "port_online.h"
 #include "mac_tunnel.h"
 #include "mac_gamepad.h"
+#include "mac_game_mode.h"
 #import "mac_game_window.h"
 
 /* --- image entry points (linked into the same binary) ------------------- */
@@ -335,6 +336,7 @@ static void offer_display_modes(NSSize area, CGFloat scale) {
     pthread_attr_destroy(&attr);
     if (self.skipIntro) autopilot_start();
     mac_gamepad_start(self.padSlot);
+    mac_game_mode_begin();
 }
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)app {
     return YES;
@@ -504,8 +506,10 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--pad") && i + 1 < argc && parse_pad_slot(argv[i + 1], &pad_slot)) i++;
         else if (!strcmp(argv[i], "--tile") && i + 1 < argc && parse_tile(argv[i + 1], &tile_index, &tile_count)) i++;
         else if (!strcmp(argv[i], "--mute")) setenv("PORT_AUDIO_MUTE", "1", 1);
+        else if (!strcmp(argv[i], "--music-off")) setenv("PORT_MUSIC_OFF", "1", 1);
+        else if (!strcmp(argv[i], "--tips-off")) setenv("PORT_TIPS_OFF", "1", 1);
         else {
-            fprintf(stderr, "usage: %s [--game <game folder>] [--user <dir>] [--nls <c_1252.nls>] [--skip-intro] [--fullscreen | --windowed] [--online-server <host>[:<port>] | off] [--pad <1-8> | off] [--tile <i>/<n>] [--mute]\n", argv[0]);
+            fprintf(stderr, "usage: %s [--game <game folder>] [--user <dir>] [--nls <c_1252.nls>] [--skip-intro] [--fullscreen | --windowed] [--online-server <host>[:<port>] | off] [--pad <1-8> | off] [--tile <i>/<n>] [--mute] [--music-off] [--tips-off]\n", argv[0]);
             return 2;
         }
     }

@@ -34,6 +34,33 @@ the original behaviour stays available. The game files are not modified.
                       Runtime switch: PORT_DLC_CARS=always owns them from the
                       start, PORT_DLC_CARS=0 restores the game's own ownership.
 
+  realtime-ticks      The frame's simulation tick count ([main+0x9F6E68], read
+                      by the tick loop 0x0051B180; always 1 in the game) is
+                      the number of tick periods of wall time since the last
+                      frame, 1 to 4: below 60 fps the world keeps real-time
+                      speed instead of slowing down. Off unless
+                      PORT_REALTIME_TICKS=1; see runtime/port_realtime.c.
+
+  music-off           The profile's music volume is 0 when it loads (the
+                      other audio settings load as saved); the menu can raise
+                      it again. Off unless PORT_MUSIC_OFF=1 (--music-off).
+
+  tips-off            The profile's "Tips" option (the radio DJ) is off when
+                      it loads; the options menu can turn it on again. Off
+                      unless PORT_TIPS_OFF=1 (--tips-off). Same patch site as
+                      music-off.
+
+  no-lag-kick         The session host does not kick players for a poor
+                      connection (kick reason 4, 0x00800F40 called from
+                      0x00655FEF). Runtime switch: PORT_LAG_KICK=1 restores it.
+
+  no-link-timeout     A DirtySDK game connection whose link is up is not
+                      dropped when nothing arrived from that player for the
+                      time limit (15 s; 0x0085B680 called from 0x0085C443).
+                      On when the online server is on this machine
+                      (split screen); PORT_LINK_TIMEOUT=1 keeps the limit,
+                      PORT_LINK_TIMEOUT=0 drops it for any server.
+
 Usage: tools/port_patches.py <generated lift dir>
 """
 import re, sys
@@ -104,6 +131,49 @@ PATCHES = [
     ('added-vehicles-no-pack', 0x006FC030,
      '    { extern int port_is_added_vehicle(uint32_t lo, uint32_t hi);   /* port patch added-vehicles-no-pack (tools/port_patches.py) */\n'
      '      if (port_is_added_vehicle(MEM32(g_ecx), MEM32(g_ecx + 4u))) { g_eax = 0x26u; g_next = MEM32(g_esp); g_esp += 4; return; } }\n'),
+    # no-lag-kick: 0x00800F40(persona, reason) (stdcall, ret 8) is the session
+    # host's kick (gset KICK=/KICK_REASON=). The only caller with reason 4 is
+    # the host's periodic player check 0x00655F00 (call at 0x00655FEF): every
+    # few seconds it kicks a player whose flag player+0xD40 is set, which the
+    # game sets when too little of that player's traffic arrives. Several
+    # copies on one machine (docs/SPLIT-SCREEN.md) lose players to it while
+    # their links stay connected. The patch leaves reason-4 kicks out; the
+    # other kicks (reason 3: never connected) stay.
+    # Runtime switch: PORT_LAG_KICK=1 restores them.
+    # realtime-ticks: runtime/port_realtime.c. 0x0051B180 (eax = main
+    # object) runs [eax+0x9F6E68] simulation ticks; set the count first.
+    ('realtime-ticks', 0x0051B180,
+     '    { extern int port_realtime_ticks_enabled, port_sim_hz; extern uint32_t port_realtime_ticks(int hz);   /* port patch realtime-ticks (tools/port_patches.py) */\n'
+     '      if (port_realtime_ticks_enabled) MEM32(g_eax + 0x9F6E68u) = port_realtime_ticks(port_sim_hz); }\n'),
+    # music-off, tips-off: 0x0062ADF0 (edi = profile) checks a profile
+    # just loaded (called from 0x00629A0B), falling back to defaults for
+    # values out of range, before the game takes its settings from it (the
+    # settings messages written by 0x0062AEE0: 0x1F0 music +0x7360 and
+    # effects +0x7364, 0-10; 0x1FD Tips, byte +0x7371, 1 = on, the default
+    # set at 0x0062B6AE). The options menu only copies these (0x0062AC90,
+    # 0x00633740), so the patch sets the profile itself: music 0, tips off.
+    # Split-screen players 2+ start with music off and with tips off, which
+    # quiets the radio DJ whose voice otherwise comes from every copy. The
+    # options menu can turn them back on; the next start turns them off again.
+    ('music-off', 0x0062ADF0,
+     '    { extern int port_music_off, port_tips_off;   /* port patch music-off, tips-off (tools/port_patches.py) */\n'
+     '      if (port_music_off) MEM32(g_edi + 0x7360u) = 0u;\n'
+     '      if (port_tips_off) MEM8(g_edi + 0x7371u) = 0u; }\n'),
+    # no-link-timeout: the connection update (0x0085C2xx..0x0085C46F) drops a
+    # connected player through 0x0085B680 (cdecl; esi = connection) at
+    # 0x0085C443 when the game link (connection +0xA8) is down (link +0x81 = 0)
+    # or no packet arrived for connection-limit [+0x168] ms (default 15000,
+    # control 'time'). port_link_timeout_keeps (runtime/static_entry.c) logs
+    # which, and keeps the connection when the link is up. The drop fires the session's event 6, which marks the
+    # player for kick reason 4. Split-screen copies on one machine lose all
+    # traffic between two players for 10-30 s at a time (cause not yet
+    # known), so with a local server only the silence limit is left out.
+    ('no-link-timeout', 0x0085B680,
+     '    { extern int port_link_timeout_keeps(void);   /* port patch no-link-timeout (tools/port_patches.py) */\n'
+     '      if (MEM32(g_esp) == 0x0085C448u && port_link_timeout_keeps()) { g_next = MEM32(g_esp); g_esp += 4; return; } }\n'),
+    ('no-lag-kick', 0x00800F40,
+     '    { extern int port_no_lag_kick;   /* port patch no-lag-kick (tools/port_patches.py) */\n'
+     '      if (port_no_lag_kick && MEM32(g_esp + 8u) == 4u) { g_next = MEM32(g_esp); g_esp += 12; return; } }\n'),
     ('msg-spy-005B0200', 0x005B0200, _msg_spy(0x005B0200)),
     ('msg-spy-005D6130', 0x005D6130, _msg_spy(0x005D6130)),
     # online-ssl-takeover: 0x00868A40 is DirtySDK ProtoSSLConnect (state in

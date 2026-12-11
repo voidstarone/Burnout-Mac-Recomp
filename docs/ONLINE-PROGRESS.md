@@ -306,3 +306,37 @@ Tools: disassembly with `llvm-objdump -d` of `BurnoutParadise.exe`
 `macos/build-macos.sh`; fuzz targets type-check with `cargo check` in
 `server/fuzz` (running cargo-fuzz needs a nightly toolchain called
 directly, not through an asdf `cargo` shim).
+
+## Kicks for a poor connection (reason 4): cause and scheduler fix (2026-12-11)
+
+With 3-4 copies the host kicked players with `gset KICK_REASON=4` while the
+links stayed open. Read from the disassembly:
+
+- Kick: the host's periodic check 0x00655F00 kicks a player whose flag
+  player+0xD40 is set (call 0x00800F40 at 0x00655FEF, reason 4).
+- Flag: set at 0x007FB00F when sending a game message to that player
+  (0x007F94F0 -> NetGameLinkSend 0x00866E10) returns <= 0.
+- CommUDPSend 0x00865940 returns 0 when the link's reliable send ring is full,
+  before it looks at the unreliable flag: unreliable sends are refused too.
+  The "lost" outgoing packets of the 4-player run were never sent.
+- The ring fills when acks are read late. DirtySock holds one received
+  datagram per socket (all peers share the port-1000 socket); its receive
+  thread 0x0086E8F0 asks for the next one only after the slot is read.
+  CommUDP's receive callback 0x00864FF0 only tries the link lock 0x010EA664
+  (NetCritTry 0x00869E40: InterlockedExchange on a busy flag, then
+  EnterCriticalSection); if busy it counts a miss (0x010EA160) and leaves the
+  datagram in the slot until the 100 ms idle callback
+  (`SocketCallback(sock, 2, 100, ref, 0x00864FF0)`) or a Send drains it.
+
+On Windows the receive thread runs on another core and the lock is held for
+microseconds. In the port a thread woken from a wait took the guest CPU at
+the running thread's next API call, and the main thread makes several while
+it holds the link lock (InterlockedExchange, EnterCriticalSection,
+GetCurrentThreadId, sendto): the receive thread nearly always found the lock
+taken.
+
+Fix (runtime/static_threads.c, static_bridges.c, static_entry.c): a thread
+holding a guest critical section is not pre-empted until it leaves the last
+one, for at most 1 ms per hold (`PORT_LOCK_DEFER_US`, 0 restores the old
+behaviour); the Interlocked atomics are no longer reschedule points. Check:
+`PORT_HOOK_VAS=0x0086507C` logs each missed callback.
