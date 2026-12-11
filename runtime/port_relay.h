@@ -40,6 +40,18 @@ int port_relay_is_virtual(const struct sockaddr_in *to);
  * address and port, and expects every player on the game's own port. */
 void port_relay_note_bind(int fd, uint16_t requested_port);
 
+/* Puts the port the game asked for into `name`, the host's local name of
+ * datagram socket `fd`, when the socket got another one (see
+ * port_relay_note_bind); otherwise leaves `name` as it is. The game must see
+ * the port it bound: DirtySock's CommUDPListen (0x008654E0) asks every open
+ * link's socket for its bound port (SocketInfo 'bind', 0x0086F3E0) and shares
+ * the socket whose port equals the one it wants. Shown the host's substitute
+ * port it found no match and opened one socket per link; the relay answers
+ * a player on the socket that sent last, so most datagrams arrived on
+ * another link's socket, and CommUDP drops a packet whose socket is not its
+ * link's (0x008649ED). */
+void port_relay_local_name(int fd, struct sockaddr_in *name);
+
 /* Sends `length` bytes to virtual address `to` through the relay, from
  * datagram socket `fd`. Returns `length` or -1 with errno set (ENETUNREACH
  * while no ticket is known). */

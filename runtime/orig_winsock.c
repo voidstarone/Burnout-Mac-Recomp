@@ -271,6 +271,7 @@ static int name_call(const uint32_t *a, uint32_t *r, int peer) {
     struct sockaddr_in sa; socklen_t len = sizeof sa;
     memset(&sa, 0, sizeof sa);
     if ((peer ? getpeername : getsockname)(fd, (struct sockaddr *)&sa, &len)) FAIL(map_errno(errno));
+    if (!peer) port_relay_local_name(fd, &sa);              /* the port the game bound, not the relay's substitute */
     addr_out(GA(1), GA(2), &sa);
     *r = 0;
     return GM_OK;
@@ -323,6 +324,7 @@ static int ws_sendto(const uint32_t *a, uint32_t *r) {      /* (s, buf, len, fla
         else n = sendto(fd, G(GA(1)), GA(2), flags, (struct sockaddr *)&sa, sizeof sa);
         err = errno;
     } else { n = send(fd, G(GA(1)), GA(2), flags); err = errno; }
+    if (n < 0 && trace()) fprintf(stderr, "PORT_NET sendto(0x%X) failed: %s\n", GA(0), strerror(err));
     if (n < 0) FAIL(map_errno(err));
     *r = (uint32_t)n;
     return GM_OK;

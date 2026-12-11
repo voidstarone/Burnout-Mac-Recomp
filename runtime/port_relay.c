@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
 #define RELAY_PORT 17560u
@@ -89,6 +90,74 @@ void port_relay_observe_stream(int fd, const void *data, size_t length) {
 
 int port_relay_enabled(void) { return enabled(); }
 
+/* PORT_RELAY_STATS=1 (diagnostics): once a second, one line with the game
+ * datagrams sent to and received from each player through the relay with
+ * their average size in bytes (a sender with a backlog fills every datagram),
+ * failed sends, and the longest time without a receive on a game socket. Comparing
+ * one copy's "sent to B" with B's "received from A" shows where datagrams
+ * are lost: not sent by the game, or lost between the sockets. */
+#define STATS_PEERS 16
+typedef struct { uint32_t address, sent, failed, received; uint64_t sent_bytes, received_bytes; } PeerStats;
+static PeerStats g_stats[STATS_PEERS];
+static long long g_stats_start, g_last_receive, g_longest_gap;
+
+static int stats_enabled(void) {
+    static int value = -1;
+    if (value < 0) { const char *e = getenv("PORT_RELAY_STATS"); value = e && *e && *e != '0'; }
+    return value;
+}
+static long long now_us(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (long long)t.tv_sec * 1000000ll + t.tv_nsec / 1000;
+}
+static PeerStats *stats_peer(uint32_t address) {
+    for (int i = 0; i < STATS_PEERS; i++) {
+        if (g_stats[i].address == address) return &g_stats[i];
+        if (!g_stats[i].address) { g_stats[i].address = address; return &g_stats[i]; }
+    }
+    return NULL;
+}
+/* Prints and clears the counters once a second; called with g_lock held. */
+static void stats_flush(long long now) {
+    if (!g_stats_start) { g_stats_start = now; return; }
+    if (now - g_stats_start < 1000000ll) return;
+    char line[1024];
+    int used = snprintf(line, sizeof line, "PORT_RELAY_STATS wall=%lld", (long long)time(NULL));
+    for (int i = 0; i < STATS_PEERS && g_stats[i].address && used < (int)sizeof line - 64; i++) {
+        PeerStats *p = &g_stats[i];
+        struct in_addr a = { htonl(p->address) };
+        used += snprintf(line + used, sizeof line - used, " %s:sent=%u/%lluB,fail=%u,recv=%u/%lluB", inet_ntoa(a),
+                         p->sent, (unsigned long long)(p->sent ? p->sent_bytes / p->sent : 0), p->failed,
+                         p->received, (unsigned long long)(p->received ? p->received_bytes / p->received : 0));
+        p->sent = p->failed = p->received = 0;
+        p->sent_bytes = p->received_bytes = 0;
+    }
+    snprintf(line + used, sizeof line - used, " longest_receive_gap_ms=%lld\n", g_longest_gap / 1000);
+    fputs(line, stderr);
+    g_longest_gap = 0;
+    g_stats_start = now;
+}
+static void stats_sent(uint32_t address, int failed, size_t bytes) {
+    if (!stats_enabled()) return;
+    pthread_mutex_lock(&g_lock);
+    PeerStats *p = stats_peer(address);
+    if (p) { if (failed) p->failed++; else { p->sent++; p->sent_bytes += bytes; } }
+    stats_flush(now_us());
+    pthread_mutex_unlock(&g_lock);
+}
+static void stats_received(uint32_t address, size_t bytes) {
+    if (!stats_enabled()) return;
+    long long now = now_us();
+    pthread_mutex_lock(&g_lock);
+    PeerStats *p = stats_peer(address);
+    if (p) { p->received++; p->received_bytes += bytes; }
+    if (g_last_receive && now - g_last_receive > g_longest_gap) g_longest_gap = now - g_last_receive;
+    g_last_receive = now;
+    stats_flush(now);
+    pthread_mutex_unlock(&g_lock);
+}
+
 /* Requested bind port per host fd (network byte order); 0: none recorded. */
 #define MAX_TRACKED_FDS 4096
 static uint16_t g_requested_port[MAX_TRACKED_FDS];
@@ -97,6 +166,13 @@ void port_relay_note_bind(int fd, uint16_t requested_port) {
     if (fd < 0 || fd >= MAX_TRACKED_FDS) return;
     pthread_mutex_lock(&g_lock);
     g_requested_port[fd] = requested_port;
+    pthread_mutex_unlock(&g_lock);
+}
+
+void port_relay_local_name(int fd, struct sockaddr_in *name) {
+    if (fd < 0 || fd >= MAX_TRACKED_FDS) return;
+    pthread_mutex_lock(&g_lock);
+    if (g_requested_port[fd]) name->sin_port = g_requested_port[fd];
     pthread_mutex_unlock(&g_lock);
 }
 
@@ -112,10 +188,10 @@ ssize_t port_relay_sendto(int fd, const void *data, size_t length, int flags, co
     if (!relay_endpoint(&relay)) { errno = ENETUNREACH; return -1; }
     memset(&self, 0, sizeof self);
     if (getsockname(fd, (struct sockaddr *)&self, &self_length)) return -1;
+    port_relay_local_name(fd, &self);
     pthread_mutex_lock(&g_lock);
     int have = g_have_ticket;
     memcpy(datagram + 4, g_ticket, TICKET_LEN);
-    if (fd >= 0 && fd < MAX_TRACKED_FDS && g_requested_port[fd]) self.sin_port = g_requested_port[fd];
     pthread_mutex_unlock(&g_lock);
     if (!have) { errno = ENETUNREACH; return -1; }
     memcpy(datagram, k_magic, 4);
@@ -124,6 +200,9 @@ ssize_t port_relay_sendto(int fd, const void *data, size_t length, int flags, co
     memcpy(datagram + 4 + TICKET_LEN + 6, &to->sin_port, 2);
     memcpy(datagram + CLIENT_HEADER, data, length);
     ssize_t sent = sendto(fd, datagram, CLIENT_HEADER + length, flags, (struct sockaddr *)&relay, sizeof relay);
+    int saved = errno;
+    stats_sent(ntohl(to->sin_addr.s_addr), sent < 0, length);
+    errno = saved;
     return sent < 0 ? -1 : (ssize_t)length;
 }
 
@@ -186,9 +265,19 @@ ssize_t port_relay_recvmsg(int fd, struct msghdr *msg, int flags) {
         memcpy(&from.sin_port, buffer + 8, 2);
         payload = buffer + RELAY_HEADER;
         length -= RELAY_HEADER;
+        stats_received(ntohl(from.sin_addr.s_addr), length);
     }
     msg->msg_flags = inner.msg_flags;
-    if (length > capacity) { msg->msg_flags |= MSG_TRUNC; length = capacity; }
+    if (inner.msg_flags & MSG_TRUNC) {
+        static int reported;
+        if (reported < 20) { reported++; fprintf(stderr, "PORT_RELAY datagram longer than %zu bytes cut short on receipt\n", sizeof buffer); }
+    }
+    if (length > capacity) {
+        static int reported;
+        if (reported < 20) { reported++; fprintf(stderr, "PORT_RELAY %zu-byte datagram from %s:%u cut to the game's %zu-byte buffer\n",
+                                                 length, inet_ntoa(from.sin_addr), ntohs(from.sin_port), capacity); }
+        msg->msg_flags |= MSG_TRUNC; length = capacity;
+    }
     scatter(msg, payload, length);
     if (msg->msg_name && msg->msg_namelen >= sizeof from) {
         memcpy(msg->msg_name, &from, sizeof from);
