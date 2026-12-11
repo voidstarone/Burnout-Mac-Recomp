@@ -5,6 +5,20 @@
   version 3 or later (`LICENSE`), including the online server: whoever runs a changed server for
   others must offer its source. The original port by zwaetschge keeps its MIT notice
   (`LICENSE-MIT`); MIT allows its code to be part of an AGPL work.
+- **macOS: launcher**: started without options, the game shows a launcher window first with Play
+  (one game) and Play Split Screen (the saved group of 2 to 8 players and their online names).
+  The game lives in the app (`Contents/Resources/game`); a drop box moves the dropped game folder
+  there. Tabs set the online server, intro, window and controller, the split-screen group, and the
+  graphics (resolution, aspect ratio, quality preset or custom effects, anti-aliasing, brightness,
+  contrast), kept separately for one game and each split-screen player count and written into every
+  copy's `config.ini`. Split screen runs
+  `macos/splitscreen.sh`, which `make-app.sh` now puts into the app with the local server.
+- **Split screen: player names**: `splitscreen.sh --names` and the launcher's name fields name the
+  extra players' companion accounts; the server takes `TOKEN=<owner token>-<slot>-<name>` and
+  creates or renames the companion (falls back to `<owner>-<slot>` when the name is taken).
+- **macOS: `--skip-intro` no longer presses Enter**: it only skips the videos. The automatic Enter
+  presses (which also confirmed car choice and entering the world) are now `--auto-enter`, for
+  unattended tests.
 - **Online: two players link up**: through the public server, two copies' peer links now open
   (the blocker was the server's router forwarding the UDP ports as TCP; docs/ONLINE-SERVER.md says
   how to check). One copy still crashes a few seconds later (docs/ONLINE-PROGRESS.md). Debug aid

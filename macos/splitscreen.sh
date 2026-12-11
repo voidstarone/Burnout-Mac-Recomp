@@ -1,7 +1,7 @@
 #!/bin/sh
 # Several copies of the macOS port on one screen, one controller each.
 #
-#   macos/splitscreen.sh [--server local|<host>] [--new-logins] <2-8> [burnout-mac options...]
+#   macos/splitscreen.sh [--server local|<host>] [--new-logins] [--names <p2>,<p3>,...] <2-8> [burnout-mac options...]
 #   e.g. macos/splitscreen.sh 2 --game "<game folder>" --skip-intro
 #
 # Copy i gets tile i of the screen (--tile i/n: halves for 2, a 2x2 grid for
@@ -36,24 +36,37 @@
 # companion's own token. --new-logins makes the request again for every extra
 # player (when a companion keeps failing to sign in).
 #
+# --names gives the extra players' online names, player 2's first, comma
+# separated; an empty entry keeps the server's choice ("rat-2"). A name is 3
+# to 16 letters, digits, '_' or '-', starting with a letter. The name rides
+# along in the companion request (<token>-<player>-<name>): the server names
+# a new companion that, or renames the existing one, unless another account
+# has the name. A player whose name changed since the last run gets a new
+# companion request.
+#
 # A new player folder also gets a copy of player 1's controls (controls.ini).
 # Without one the game picks its default for the Xbox pad every copy is
 # shown, which binds no driving keys: the keyboard would work in menus only.
 #
-# BURNOUT_MAC overrides the executable (default out/macos/burnout-mac).
+# BURNOUT_MAC overrides the executable (default out/macos/burnout-mac);
+# SPLITSCREEN_SERVER_EXE and SPLITSCREEN_ACCOUNTS the local server and its
+# accounts file (default server/target/release/paradise-server and
+# server/accounts.txt; the login tokens live beside the accounts file).
 # Stop with Ctrl-C (closes every copy) or quit the copies one by one.
 set -eu
 
 usage() {
-    echo "usage: $0 [--server local|<host>] [--new-logins] <2-8> [burnout-mac options...]" >&2
+    echo "usage: $0 [--server local|<host>] [--new-logins] [--names <p2>,<p3>,...] <2-8> [burnout-mac options...]" >&2
     exit 2
 }
 new_logins=0
+names=
 server=${SPLITSCREEN_SERVER:-local}
 while [ $# -ge 1 ]; do
     case $1 in
         --new-logins) new_logins=1; shift ;;
         --server) [ $# -ge 2 ] || usage; server=$2; shift 2 ;;
+        --names) [ $# -ge 2 ] || usage; names=$2; shift 2 ;;
         *) break ;;
     esac
 done
@@ -73,6 +86,22 @@ case $server in
     *) server_address=$server ;;
 esac
 
+# player_name <player>: the name --names gives player <player> (2..8), or empty.
+player_name() {
+    printf '%s\n' "$names" | awk -F, -v field=$(($1 - 1)) '{ print $field }'
+}
+i=2
+while [ "$i" -le "$count" ]; do
+    name=$(player_name "$i")
+    case $name in
+        "") ;;
+        [A-Za-z]*[!A-Za-z0-9_-]*) echo "$0: player $i's name '$name' may only have letters, digits, '_' and '-'" >&2; exit 2 ;;
+        [A-Za-z]??*) [ ${#name} -le 16 ] || { echo "$0: player $i's name '$name' is longer than 16" >&2; exit 2; } ;;
+        *) echo "$0: player $i's name '$name' must start with a letter and have 3 to 16 characters" >&2; exit 2 ;;
+    esac
+    i=$((i + 1))
+done
+
 root=$(cd "$(dirname "$0")/.." && pwd)
 exe=${BURNOUT_MAC:-$root/out/macos/burnout-mac}
 [ -x "$exe" ] || { echo "$0: $exe not found; build with macos/build-macos.sh" >&2; exit 1; }
@@ -87,8 +116,9 @@ login_size=1024
 sign_in_wait=180
 # The server's redirector port: the first one the game connects to.
 redirector_port=21841
-# Which server an extra player's saved login is for.
+# Which server an extra player's saved login is for, and the name it asked for.
 server_marker=splitscreen-server
+name_marker=splitscreen-name
 
 user_dir() {
     if [ "$1" -eq 1 ]; then echo "$player1"; else echo "$support/BurnoutPR-p$1"; fi
@@ -152,14 +182,16 @@ if [ "$server" = local ]; then
         existing=$(lsof -nP -iTCP:"$redirector_port" -sTCP:LISTEN -t 2>/dev/null | head -n 1 || true)
         echo "using the server already running on 127.0.0.1 (pid ${existing:-?}); restart it after rebuilding the server"
     else
-        server_exe="$root/server/target/release/paradise-server"
+        server_exe=${SPLITSCREEN_SERVER_EXE:-$root/server/target/release/paradise-server}
+        accounts=${SPLITSCREEN_ACCOUNTS:-$root/server/accounts.txt}
         [ -x "$server_exe" ] || {
             echo "$0: $server_exe not found; build it with: (cd server && cargo build --release)" >&2
             exit 1
         }
         server_log="$player1/splitscreen-server.log"
         mkdir -p "$player1"
-        (cd "$root" && exec "$server_exe" serve --accounts server/accounts.txt) >"$server_log" 2>&1 &
+        mkdir -p "$(dirname "$accounts")"
+        (cd "$root" && exec "$server_exe" serve --accounts "$accounts") >"$server_log" 2>&1 &
         server_pid=$!
         waited=0
         until listening; do
@@ -221,8 +253,8 @@ start_player() {
     echo "player $player: pid $!, log $user/port.log"
 }
 
-# Players 2..n that need a companion request: no saved login, or one for
-# another server (which the game would retry for ever).
+# Players 2..n that need a companion request: no saved login, one for
+# another server (which the game would retry for ever), or a new name.
 needs_login=
 i=2
 while [ "$i" -le "$count" ]; do
@@ -230,7 +262,9 @@ while [ "$i" -le "$count" ]; do
     user=$(user_dir "$i")
     login="$user/$game_dir/$login_name"
     marker=$(cat "$user/$server_marker" 2>/dev/null || true)
-    if [ "$new_logins" -eq 1 ] || [ "$marker" != "$server" ] || [ -z "$(saved_token "$login")" ]; then
+    old_name=$(cat "$user/$name_marker" 2>/dev/null || true)
+    if [ "$new_logins" -eq 1 ] || [ "$marker" != "$server" ] || [ -z "$(saved_token "$login")" ] ||
+       [ "$old_name" != "$(player_name "$i")" ]; then
         needs_login="$needs_login $i"
     fi
     i=$((i + 1))
@@ -257,10 +291,12 @@ if [ -n "$needs_login" ]; then
     done
     for i in $needs_login; do
         user=$(user_dir "$i")
+        name=$(player_name "$i")
         if [ -n "$token" ]; then
-            write_login "$user/$game_dir/$login_name" "$token-$i"
-            echo "player $i: signs in as player 1's companion"
-        else
+            write_login "$user/$game_dir/$login_name" "$token-$i${name:+-$name}"
+            echo "$name" >"$user/$name_marker"
+            echo "player $i: signs in as player 1's companion${name:+ $name}"
+        elif [ "$(cat "$user/$server_marker" 2>/dev/null || true)" != "$server" ]; then
             # A login for another server would be retried for ever.
             write_login "$user/$game_dir/$login_name" ""
         fi

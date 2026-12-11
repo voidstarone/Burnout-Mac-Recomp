@@ -25,6 +25,19 @@ Until the peer connection works, each player drives alone in the same game.
 
 ## Quick start
 
+From the launcher (start the app, or `out/macos/burnout-mac` with no options): set the group
+once in the Split Screen tab (2 to 8 players, the extra players' names; both are kept), pick the
+server in the Game tab and the split-screen graphics in the Graphics tab, then press **Play Split
+Screen**. **Play** next to it still starts one game, so the same group is one click away every
+time without getting in the way of playing alone. The launcher writes each copy's
+graphics into its `config.ini` and runs this script for you; the script's output goes to
+`~/Library/Application Support/BurnoutPR/splitscreen.log`. In the app bundle (`make-app.sh`) the
+script is `Contents/Resources/splitscreen.sh` and the local server `Contents/MacOS/paradise-server`
+(copied when `server/target/release/paradise-server` is built); that server keeps its accounts in
+`~/Library/Application Support/BurnoutPR/server/accounts.txt`, so player 1 needs an account there.
+
+From a terminal:
+
 ```sh
 macos/splitscreen.sh 2 --game "<game folder>"                                # 2 to 8 players, local server
 macos/splitscreen.sh --server burnout.ratbum.com 2 --game "<game folder>"   # a remote server
@@ -65,7 +78,9 @@ signs in to the usual server.
    one at a time (Command-Q in the copy in front).
 
 `--new-logins`, given before the player count, makes every extra player
-ask for its companion login again (see [Logins](#logins)).
+ask for its companion login again (see [Logins](#logins)). `--names
+Sam,Alex,,Kim` (also before the count) names players 2, 3 and 5; see
+[Names](#names).
 
 Any other `burnout-mac` options (`--game`, `--skip-intro`,
 `--online-server`, `--nls`) are passed to every copy. `--user`, `--pad`,
@@ -126,6 +141,18 @@ How a player folder gets its login:
 If player 1 doesn't sign in within 180 s (offline, or "remember me" not
 ticked), the other copies start anyway with no saved login and sign in by
 hand.
+
+### Names
+
+By default player *i*'s account is `<player 1's name>-<i>`. `--names` (or the launcher's name
+fields) asks for other names: the companion request then carries the name
+(`<token>-<i>-<name>`), and the server creates the companion with that name, or renames the
+existing companion account (same user ID, same progress) when the name changed. A name is 3 to 16
+letters, digits, `_` or `-`, starting with a letter. If another account already has it, a new
+companion falls back to `<player 1's name>-<i>` and an existing one keeps its name (the server logs
+why). The launcher remembers each folder's last name (`<player folder>/splitscreen-name`) and makes
+a new request when it changes, so player 1 must sign in during that start. Works the same on the
+local server and on a remote one, which needs the server from 11 December 2026 or later.
 
 Use `--new-logins` when an extra player keeps failing to sign in, or to turn
 a folder that had signed in to an ordinary account on the same server into a
@@ -224,7 +251,12 @@ out/macos/burnout-mac --game "<game folder>" --user "$HOME/Library/Application S
 | `macos/mac_game_window.m` | `GameTileFrame` (tile geometry), the borderless `GameTileWindow`, `GameDisplayModes` for a screen or a tile |
 | `macos/mac_host.m` | `--pad`, `--tile`, `--mute`, `--music-off`, `--tips-off`; hides menu bar and Dock for tiles; offers the tile size as the desktop |
 | `macos/mac_audio_out.c` | `PORT_AUDIO_MUTE` |
-| `macos/splitscreen.sh` | the launcher; copies player 1's save, writes companion requests |
+| `macos/splitscreen.sh` | the split-screen script; copies player 1's save, writes companion requests (with names) |
+| `macos/mac_launcher_window.m` | the launcher window shown when the game starts without options |
+| `macos/mac_game_install.m`, `mac_game_drop_view.m` | the game inside the app, and the drop box that moves it there |
+| `macos/mac_launcher_settings.m` | the launcher's saved settings, graphics per player count, player folders |
+| `macos/mac_launch.m` | writes each copy's graphics, runs `splitscreen.sh` |
+| `macos/mac_game_config.m` | graphics settings and the game's `config.ini` |
 | `server/src/accounts.rs` | companion accounts (`AccountStore::companion`, `CompanionSlot`) |
 | `server/src/lobby/session.rs` | `check_companion`: the companion login |
 | `runtime/static_bridges.c` | the virtual Xbox 360 pad every copy shows the game (`PORT_GAMEPAD=0` hides it) |

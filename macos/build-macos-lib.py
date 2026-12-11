@@ -133,8 +133,19 @@ r = subprocess.run([CC, '-O2', '-std=gnu11', *COMMON, '-I', str(ROOT / 'macos'),
 if r.returncode:
     print('FAIL mac_game_mode.c', r.stderr[-1500:]); sys.exit(1)
 
+# The launcher shown before the game (mac_launcher_window.m and its helpers).
+launcher_objs = []
+for name in ['mac_game_config', 'mac_launcher_settings', 'mac_launch', 'mac_game_install', 'mac_game_drop_view', 'mac_launcher_window']:
+    obj = OUT / 'obj' / f'{name}.o'
+    r = subprocess.run([CC, '-O2', '-fobjc-arc', '-std=gnu11', *COMMON, '-I', str(ROOT / 'macos'),
+                        '-c', str(ROOT / 'macos' / f'{name}.m'), '-o', str(obj)],
+                       capture_output=True, text=True)
+    if r.returncode:
+        print(f'FAIL {name}.m', r.stderr[-1500:]); sys.exit(1)
+    launcher_objs.append(obj)
+
 exe = OUT / 'burnout-mac'
-(OUT / 'link.rsp').write_text('\n'.join(str(o) for o in objs + [host_obj, camera_obj, window_obj, tunnel_obj, gamepad_obj, game_mode_obj]))
+(OUT / 'link.rsp').write_text('\n'.join(str(o) for o in objs + [host_obj, camera_obj, window_obj, tunnel_obj, gamepad_obj, game_mode_obj, *launcher_objs]))
 r = subprocess.run([CXX, '-o', str(exe), f'@{OUT / "link.rsp"}', str(args.jit_lib.resolve()), *EXTRA_LIBS,
                     '-framework', 'Cocoa', '-framework', 'Metal', '-framework', 'QuartzCore',
                     '-framework', 'CoreAudio', '-framework', 'AudioToolbox',

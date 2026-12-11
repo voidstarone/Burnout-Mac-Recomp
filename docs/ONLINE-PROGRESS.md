@@ -12,14 +12,14 @@ server/target/release/paradise-server serve --accounts server/accounts.txt --cap
 # create an account (server stopped; password read from stdin, never logged)
 server/target/release/paradise-server add-account <name> --accounts server/accounts.txt
 # game
-PORT_ONLINE_SERVER=127.0.0.1 PORT_TRACE_NET=1 out/macos/burnout-mac --game <game folder> --skip-intro
+PORT_ONLINE_SERVER=127.0.0.1 PORT_TRACE_NET=1 out/macos/burnout-mac --game <game folder> --skip-intro --auto-enter
 ```
 
 Second game copies (`--user`) and bot players (`paradise-bot`):
 [ONLINE-CLIENTS.md](ONLINE-CLIENTS.md).
 
 The server prints every packet (password fields are never shown). An
-unattended `--skip-intro` run signs in by itself about two times in three
+unattended `--skip-intro --auto-enter` run signs in by itself about two times in three
 (saved credentials plus the automatic Enter presses), so the sign-in can be
 tested without anyone at the keyboard. Run it under `script -q <log> ...` so
 stderr is a terminal; otherwise the log goes to

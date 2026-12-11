@@ -87,11 +87,27 @@ out/macos/burnout-mac --game "/path/to/Burnout Paradise The Ultimate Box"
 | `--user <dir>` | saves, caches and log; default `~/Library/Application Support/BurnoutPR` |
 | `--nls <file>` | path to `c_1252.nls` (`sortdefault.nls` must sit next to it) |
 | `--fullscreen`, `--windowed` | start in native full screen or in a window (the choice is remembered) |
-| `--skip-intro` | skip the logo videos and press Enter until a key is pressed (for testing) |
+| `--skip-intro` | skip the logo videos and the city tour |
+| `--auto-enter` | press Enter every 1.5 s until a key is pressed or 75 s pass, through the start screens (unattended tests only: it also confirms car choice and entering the world) |
 | `--online-server <host>[:<port>]` \| `off` | online server for this run; see [Online play](#online-play) |
 | `--pad <1-8>` \| `off` | which game controller this copy reads: the n-th connected (default 1); `off` reads none |
 | `--tile <i>/<n>` | borderless window on part <i> of the screen split <n> ways (n up to 4); see [Split screen](#split-screen) |
 | `--mute` | play no sound (for the extra copies in a split screen) |
+
+**Launcher:** started without options (the app from Finder, or `burnout-mac` alone), the game first
+shows a launcher window with two buttons: **Play** starts one game, **Play Split Screen** starts the
+saved [split-screen](#split-screen) group. The game lives inside the app
+(`Contents/Resources/game`): until it is there, the Game tab shows a drop box; drag the folder with
+`BurnoutParadise.exe` (or a folder up to three levels above it) onto it, or click it, and the folder
+is moved into the app. The Game tab also sets the online server (public, this Mac for split screen,
+another, or offline), skipping the intro videos, window or full screen and the controller. The Split
+Screen tab keeps the group: 2 to 8 players and the extra players' online names, saved for next time.
+The Graphics tab (resolution, aspect ratio, quality preset or custom shadows, motion blur, textures,
+reflections and SSAO, anti-aliasing, brightness, contrast) has one set for Play and one per
+split-screen player count, so eight copies can run on Low while one game stays on High; the Play
+buttons write them into every copy's `config.ini`. Untick "Show this launcher" to start straight
+away with what was played last; hold Option while starting to get it back. Any command-line option
+skips the launcher.
 
 The first start is slow: the JIT translates the game's code and every shader is compiled once. Both
 are cached in the user folder, so later starts are fast. When the app is not started from a

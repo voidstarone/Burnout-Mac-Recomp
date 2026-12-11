@@ -27,6 +27,10 @@
 #include "mac_gamepad.h"
 #include "mac_game_mode.h"
 #import "mac_game_window.h"
+#import "mac_launcher_settings.h"
+#import "mac_launcher_window.h"
+#import "mac_launch.h"
+#import "mac_game_install.h"
 
 /* --- image entry points (linked into the same binary) ------------------- */
 extern int port_entry_ex(const char *game_root, const char *user_root,
@@ -59,7 +63,7 @@ static void *game_thread(void *arg) {
     return NULL;
 }
 
-/* --- --skip-intro: confirm the start screens for the player --------------- */
+/* --- --auto-enter: confirm the start screens, for unattended tests ------- */
 /* Title screen, main menu and the new-game licence screens each wait for
  * Enter. Presses it at a steady pace until the player touches a key, or for
  * AUTOPILOT_SECONDS at most. Main thread only. */
@@ -71,7 +75,7 @@ static void autopilot_stop(void) {
     if (!g_autopilot) return;
     [g_autopilot invalidate];
     g_autopilot = nil;
-    fprintf(stderr, "PORT_NOTE --skip-intro: automatic Enter presses stopped\n");
+    fprintf(stderr, "PORT_NOTE --auto-enter: automatic Enter presses stopped\n");
 }
 static void autopilot_start(void) {
     NSDate *end = [[NSDate dateWithTimeIntervalSinceNow:AUTOPILOT_SECONDS] retain];
@@ -283,7 +287,7 @@ static void offer_display_modes(NSSize area, CGFloat scale) {
 @property(copy) NSString *gameRoot;
 @property(copy) NSString *userRoot;
 @property(copy) NSString *nlsPath;
-@property(assign) BOOL skipIntro;
+@property(assign) BOOL autoEnter;       /* --auto-enter: press Enter for the player */
 @property(assign) int fullScreen;        /* 1 / 0 from the command line, -1: as last time */
 @property(assign) unsigned padSlot;      /* --pad: which controller this copy reads, 0 = none */
 @property(assign) unsigned tileIndex;    /* --tile i/n: this copy's part of the screen, 0 = none */
@@ -334,7 +338,7 @@ static void offer_display_modes(NSSize area, CGFloat scale) {
     pthread_t th;
     pthread_create(&th, &attr, game_thread, &args);
     pthread_attr_destroy(&attr);
-    if (self.skipIntro) autopilot_start();
+    if (self.autoEnter) autopilot_start();
     mac_gamepad_start(self.padSlot);
     mac_game_mode_begin();
 }
@@ -368,18 +372,21 @@ static void use_bundled_libraries(const char *argv0) {
 static NSString *const kGameFolderKey = @"GameFolder";
 
 static BOOL is_game_folder(NSString *dir) {
-    if (!dir.length) return NO;
-    NSFileManager *fm = [NSFileManager defaultManager];
-    return [fm fileExistsAtPath:[dir stringByAppendingPathComponent:@"BurnoutParadise.exe"]] ||
-           [fm fileExistsAtPath:[dir stringByAppendingPathComponent:@"BurnoutPR.exe"]];
+    return LauncherIsGameFolder(dir);
+}
+
+/* The game files inside the app (Contents/Resources/game, put there by
+ * macos/package-app.sh or the launcher), or nil. */
+static NSString *bundled_game_folder(void) {
+    return GameInstall.installedFolder;
 }
 
 /* The game files inside the app (Contents/Resources/game, put there by
  * macos/package-app.sh), else the folder chosen last time, else a folder
  * picker. nil if the user cancels. */
 static NSString *choose_game_folder(void) {
-    NSString *bundled = [[NSBundle mainBundle].resourcePath stringByAppendingPathComponent:@"game"];
-    if (is_game_folder(bundled)) return bundled;
+    NSString *bundled = bundled_game_folder();
+    if (bundled) return bundled;
 
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
     NSString *saved = [defaults stringForKey:kGameFolderKey];
@@ -432,19 +439,16 @@ static NSString *find_nls(NSString *userRoot) {
     return nil;
 }
 
-/* The project's public online server, used unless another is named. */
-static const char kDefaultOnlineServer[] = "burnout.ratbum.com";
-
 /* Online play: the server comes from --online-server, PORT_ONLINE_SERVER, the
  * OnlineServer user default (`defaults write dev.plum.burnoutport.macos
- * OnlineServer <host>`), else kDefaultOnlineServer. "off" in any of them
+ * OnlineServer <host>`), else LauncherPublicServer. "off" in any of them
  * keeps the game offline. A public server is reached through the TLS proxy
  * (mac_tunnel.h), whose loopback port the runtime finds in
  * PORT_ONLINE_TUNNEL; a local development server needs none. */
 static void start_online_tunnel(void) {
     if (!getenv("PORT_ONLINE_SERVER")) {
         NSString *server = [[NSUserDefaults standardUserDefaults] stringForKey:@"OnlineServer"];
-        setenv("PORT_ONLINE_SERVER", server.length ? server.UTF8String : kDefaultOnlineServer, 1);
+        setenv("PORT_ONLINE_SERVER", (server.length ? server : LauncherPublicServer).UTF8String, 1);
     }
     if (!strcasecmp(getenv("PORT_ONLINE_SERVER"), "off")) {
         unsetenv("PORT_ONLINE_SERVER");
@@ -491,15 +495,80 @@ static int parse_pad_slot(const char *text, unsigned *slot) {
     return 1;
 }
 
+/* What the launcher decided for this process. */
+typedef struct {
+    const char *game;
+    int skip_intro;
+    int full_screen;
+    unsigned pad_slot;
+} SingleGame;
+
+static void alert(NSString *message, NSString *detail) {
+    NSAlert *box = [[[NSAlert alloc] init] autorelease];
+    box.messageText = message;
+    box.informativeText = detail;
+    [NSApp activateIgnoringOtherApps:YES];
+    [box runModal];
+}
+
+/* Started without options: show the launcher (unless turned off; Option
+ * shows it anyway), write the graphics for the chosen player count, then
+ * either start split screen and return its exit status, or fill `game` for
+ * a single game in this process and return -1. */
+static int run_launcher(SingleGame *game) {
+    LauncherSettings *settings = [[[LauncherSettings alloc] initWithDefaults:NSUserDefaults.standardUserDefaults] autorelease];
+    BOOL ready = bundled_game_folder() != nil;
+    BOOL option_held = (NSEvent.modifierFlags & NSEventModifierFlagOption) != 0;
+    BOOL new_logins = NO;
+    BOOL split = settings.lastPlayedSplitScreen;
+    if (settings.showAtStart || option_held || !ready) {
+        install_main_menu(@"Burnout Paradise");   /* Edit menu: copy and paste in the fields */
+        LauncherWindowController *launcher =
+            [[[LauncherWindowController alloc] initWithSettings:settings] autorelease];
+        LauncherChoice choice = [launcher runModal];
+        if (choice == LauncherChoiceQuit) return 0;
+        split = choice == LauncherChoicePlaySplitScreen;
+        new_logins = launcher.newLogins;
+    }
+    NSString *folder = bundled_game_folder();
+
+    NSError *error = nil;
+    NSUInteger players = split ? settings.splitPlayerCount : 1;
+    if (!LauncherWriteGraphics(settings, players, &error))
+        fprintf(stderr, "PORT_NOTE launcher: graphics settings not written: %s\n", error.localizedDescription.UTF8String);
+
+    if (split) {
+        SplitScreenLaunch *launch = [[[SplitScreenLaunch alloc] initWithSettings:settings gameFolder:folder
+                                                                       executable:NSBundle.mainBundle.executablePath] autorelease];
+        launch.newLogins = new_logins;
+        if (![launch start:&error]) {
+            alert(@"Split screen did not start", error.localizedDescription);
+            return 1;
+        }
+        fprintf(stderr, "PORT_NOTE launcher: %lu players started, log %s\n", (unsigned long)players,
+                launch.logPath.UTF8String);
+        return 0;
+    }
+
+    game->game = strdup(folder.fileSystemRepresentation);
+    game->skip_intro = settings.skipIntro;
+    game->full_screen = settings.windowMode == LauncherWindowModeWindow ? 0
+                      : settings.windowMode == LauncherWindowModeFullScreen ? 1 : -1;
+    game->pad_slot = (unsigned)settings.padSlot;
+    setenv("PORT_ONLINE_SERVER", settings.serverArgument.UTF8String, 1);
+    return -1;
+}
+
 int main(int argc, char **argv) {
     const char *game = NULL, *user = NULL, *nls = NULL;
-    int skip_intro = 0, full_screen = -1;
+    int skip_intro = 0, auto_enter = 0, full_screen = -1;
     unsigned pad_slot = 1, tile_index = 0, tile_count = 0;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--game") && i + 1 < argc) game = argv[++i];
         else if (!strcmp(argv[i], "--user") && i + 1 < argc) user = argv[++i];
         else if (!strcmp(argv[i], "--nls") && i + 1 < argc) nls = argv[++i];
         else if (!strcmp(argv[i], "--skip-intro")) skip_intro = 1;
+        else if (!strcmp(argv[i], "--auto-enter")) auto_enter = 1;
         else if (!strcmp(argv[i], "--fullscreen")) full_screen = 1;
         else if (!strcmp(argv[i], "--windowed")) full_screen = 0;
         else if (!strcmp(argv[i], "--online-server") && i + 1 < argc) setenv("PORT_ONLINE_SERVER", argv[++i], 1);
@@ -509,8 +578,22 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--music-off")) setenv("PORT_MUSIC_OFF", "1", 1);
         else if (!strcmp(argv[i], "--tips-off")) setenv("PORT_TIPS_OFF", "1", 1);
         else {
-            fprintf(stderr, "usage: %s [--game <game folder>] [--user <dir>] [--nls <c_1252.nls>] [--skip-intro] [--fullscreen | --windowed] [--online-server <host>[:<port>] | off] [--pad <1-8> | off] [--tile <i>/<n>] [--mute] [--music-off] [--tips-off]\n", argv[0]);
+            fprintf(stderr, "usage: %s [--game <game folder>] [--user <dir>] [--nls <c_1252.nls>] [--skip-intro] [--auto-enter] [--fullscreen | --windowed] [--online-server <host>[:<port>] | off] [--pad <1-8> | off] [--tile <i>/<n>] [--mute] [--music-off] [--tips-off]\n", argv[0]);
             return 2;
+        }
+    }
+    if (argc == 1) {
+        /* The launcher needs the application object; creating it here is
+         * what [NSApplication sharedApplication] below would do anyway. */
+        @autoreleasepool {
+            [[NSApplication sharedApplication] setActivationPolicy:NSApplicationActivationPolicyRegular];
+            SingleGame chosen = { NULL, 0, -1, 1 };
+            int status = run_launcher(&chosen);
+            if (status >= 0) return status;
+            game = chosen.game;
+            skip_intro = chosen.skip_intro;
+            full_screen = chosen.full_screen;
+            pad_slot = chosen.pad_slot;
         }
     }
     if (!user) {
@@ -531,8 +614,9 @@ int main(int argc, char **argv) {
         snprintf(trap_detail, sizeof trap_detail, "%s/port-trap-detail.txt", user);
         setenv("PORT_TRAP_DETAIL", trap_detail, 0);
     }
-    /* --skip-intro: no logo videos, no city tour (runtime, PORT_SKIP_INTRO),
-     * and the start screens confirmed automatically (autopilot_start). */
+    /* --skip-intro: no logo videos, no city tour (runtime, PORT_SKIP_INTRO).
+     * --auto-enter: the start screens confirmed automatically, for unattended
+     * tests (autopilot_start). */
     if (skip_intro) setenv("PORT_SKIP_INTRO", "1", 1);
     setenv("DXVK_WSI_DRIVER", "macOS", 1);
     /* Keep DXVK's shader cache with this app's data, not in the shared
@@ -551,7 +635,7 @@ int main(int argc, char **argv) {
         [app setActivationPolicy:NSApplicationActivationPolicyRegular];
         AppDelegate *delegate = [[AppDelegate alloc] init];
         delegate.userRoot = [NSString stringWithUTF8String:user];
-        delegate.skipIntro = skip_intro != 0;
+        delegate.autoEnter = auto_enter != 0;
         delegate.fullScreen = full_screen;
         delegate.padSlot = pad_slot;
         delegate.tileIndex = tile_index;
