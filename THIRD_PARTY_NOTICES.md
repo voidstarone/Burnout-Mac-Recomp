@@ -1,5 +1,9 @@
 # Third-Party Notices & Legal Disclaimer
 
+This project is under the GNU Affero General Public License, version 3 or later ([LICENSE](LICENSE));
+the original port by zwaetschge it is based on keeps its MIT notice ([LICENSE-MIT](LICENSE-MIT)).
+The components below keep their own licences.
+
 ## Game files and binaries (not included)
 
 This repository contains **no** copyrighted files from *Burnout Paradise* or *Burnout Paradise Remastered*

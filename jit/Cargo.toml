@@ -2,7 +2,7 @@
 name = "burnout-jit"
 version = "0.1.0"
 edition = "2021"
-license = "MIT"
+license = "AGPL-3.0-or-later AND MIT"
 description = "Clean-room on-device x86-32 to ARM64/x86-64 Lazy JIT backend (iced-x86 + Cranelift)"
 
 [lib]

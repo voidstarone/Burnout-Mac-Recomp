@@ -217,7 +217,11 @@ install folder, plus a launcher.
 
 ## License
 
-The code of this project is under the **MIT License** ([LICENSE](LICENSE)). Third-party software the
-build fetches or installs at pinned versions: pcrecomp (MIT; the changes in `patches/` are MIT as
-well), DXVK (zlib), vkd3d (LGPL-2.1), MoltenVK (Apache-2.0; bundled only by `package-app.sh`, into an app for your own use), Wine (LGPL-2.1, build
+This project is free software under the **GNU Affero General Public License, version 3 or later**
+([LICENSE](LICENSE)). You may share and change it, and anything you build on it and pass on, or run
+as a service for others (such as a modified online server), must come with its source under the same
+terms. The original port by zwaetschge, which this project grew from, was released under the MIT
+License; that code keeps its MIT notice ([LICENSE-MIT](LICENSE-MIT)). Third-party software the build
+fetches or installs at pinned versions: pcrecomp (MIT; the changes in `patches/` are under this
+project's licence), DXVK (zlib), vkd3d (LGPL-2.1), MoltenVK (Apache-2.0; bundled only by `package-app.sh`, into an app for your own use), Wine (LGPL-2.1, build
 machine only), Mesa lavapipe (MIT, build machine only), Android NDK/SDK (Apache-2.0). Details: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

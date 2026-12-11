@@ -2,7 +2,7 @@
 name = "paradise-server"
 version = "0.1.0"
 edition = "2021"
-license = "MIT"
+license = "AGPL-3.0-or-later"
 description = "Online server for the Burnout Paradise port (work in progress: protocol capture)"
 
 [dependencies]

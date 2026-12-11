@@ -192,7 +192,11 @@ Arts, Criterion Games noch Valve verbunden.
 
 ## Lizenz
 
-Der Code dieses Projekts steht unter der **MIT-Lizenz** ([LICENSE](LICENSE)). Fremdsoftware, die der
-Build in festen Versionen holt oder installiert: pcrecomp (MIT; die Änderungen in `patches/` ebenfalls
-MIT), DXVK (zlib), Wine (LGPL-2.1, nur Baurechner), Mesa lavapipe (MIT, nur Baurechner),
+Dieses Projekt ist freie Software unter der **GNU Affero General Public License, Version 3 oder
+später** ([LICENSE](LICENSE)). Du darfst es teilen und ändern; was du darauf aufbaust und weitergibst
+oder für andere als Dienst betreibst (etwa einen geänderten Online-Server), muss mit seinem Quellcode
+unter denselben Bedingungen kommen. Der ursprüngliche Port von zwaetschge, aus dem dieses Projekt
+hervorging, erschien unter der MIT-Lizenz; dieser Code behält seinen MIT-Hinweis
+([LICENSE-MIT](LICENSE-MIT)). Fremdsoftware, die der Build in festen Versionen holt oder installiert:
+pcrecomp (MIT; die Änderungen in `patches/` stehen unter der Lizenz dieses Projekts), DXVK (zlib), Wine (LGPL-2.1, nur Baurechner), Mesa lavapipe (MIT, nur Baurechner),
 Android-NDK/SDK (Apache-2.0). Details: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

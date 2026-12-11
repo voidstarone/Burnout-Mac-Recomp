@@ -1,6 +1,10 @@
 # Changelog
 
 ## Unreleased
+- **Licence: AGPL-3.0-or-later**: the project is now under the GNU Affero General Public License,
+  version 3 or later (`LICENSE`), including the online server: whoever runs a changed server for
+  others must offer its source. The original port by zwaetschge keeps its MIT notice
+  (`LICENSE-MIT`); MIT allows its code to be part of an AGPL work.
 - **Online: two players link up**: through the public server, two copies' peer links now open
   (the blocker was the server's router forwarding the UDP ports as TCP; docs/ONLINE-SERVER.md says
   how to check). One copy still crashes a few seconds later (docs/ONLINE-PROGRESS.md). Debug aid
