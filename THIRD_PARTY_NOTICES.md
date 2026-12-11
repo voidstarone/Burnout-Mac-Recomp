@@ -71,7 +71,12 @@ or DLC ownership.
 - **Usage:** software Vulkan driver for the headless capture run. Debian package `mesa-vulkan-drivers`.
 - **License:** MIT.
 
-### 7. Build-time tooling (not bundled)
+### 7. MoltenVK (Vulkan on Metal)
+- **Usage:** the macOS app loads `libMoltenVK.dylib` (from Homebrew `molten-vk`); the released
+  `BurnoutPR.app` and the app from `macos/package-app.sh` carry it in `Contents/Frameworks`.
+- **License:** Apache-2.0 (<https://github.com/KhronosGroup/MoltenVK>).
+
+### 8. Build-time tooling (not bundled)
 - **Android NDK r27 / SDK build-tools 36** — Apache-2.0 / Android SDK License
 - **Zig** (MIT) via the `ziglang` Python package, **Meson** (Apache-2.0), **Ninja** (Apache-2.0)
 - **Capstone** (BSD-3-Clause), **pefile** (MIT), **Unicorn Engine** (GPL-2.0, used by the upstream

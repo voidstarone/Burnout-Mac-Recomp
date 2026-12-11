@@ -19,8 +19,8 @@ endorsed by them.
 Playable, experimental. Works on an Apple Silicon Mac: title screen, menus, saves, free roam through
 Paradise City, junkyard, paint shop, map, the licence-photo booth (webcam), windowed and native full
 screen with Retina resolutions. Online play against the project's own server (not EA's): sign-in,
-lobby and Freeburn tested with one player; two-player sessions are not tested yet. See
-[Online play](#online-play).
+lobby and Freeburn work; Freeburn with several players (split screen, up to 8 copies on one Mac)
+runs but is experimental. See [Online play](#online-play).
 
 ## What you need
 
@@ -42,6 +42,16 @@ lobby and Freeburn tested with one player; two-player sessions are not tested ye
   `make-app.sh` does not bundle MoltenVK; that app loads it from Homebrew at run time.
   `package-app.sh` (below) copies it into the app.
 
+## Download
+
+[Releases](https://github.com/voidstarone/Burnout-Mac-Recomp/releases) has `BurnoutPR.app` ready
+to run: the launcher, MoltenVK and the split-screen server inside, no game files. Unzip it, move it
+to Applications and open it. It is ad-hoc signed, not notarized: the first time, macOS refuses it;
+click Open Anyway in System Settings > Privacy & Security, or run
+`xattr -dr com.apple.quarantine /Applications/BurnoutPR.app`. Drop your game folder onto the
+launcher's drop box. The NLS tables still come from a Wine install or
+`~/Library/Application Support/BurnoutPR/nls/` (see [What you need](#what-you-need)).
+
 ## Build
 
 ```sh
@@ -51,8 +61,13 @@ cd Burnout-Mac-Recomp
 ./macos/build-dxvk-macos.sh      # DXVK v3.1.1 d3d9 for MoltenVK -> third_party/dxvk-macos
 ./macos/build-vkd3d-macos.sh     # vkd3d 1.19 shader compiler   -> third_party/vkd3d
 ./macos/build-macos.sh           # runtime + AppKit host        -> out/macos/burnout-mac
-./macos/make-app.sh              # optional: out/macos/BurnoutPR.app (ad-hoc signed)
+./macos/make-app.sh              # out/macos/BurnoutPR.app (ad-hoc signed), with the launcher
 ```
+
+`make-app.sh` also puts `macos/splitscreen.sh` and, when it has been built
+(`cd server && cargo build --release`), the local server into the app, so **Play Split Screen** can
+run its own server on this Mac. A game moved into the app by the launcher stays there across
+rebuilds.
 
 ### All-in-one app (for your own Macs)
 
@@ -73,17 +88,37 @@ shaders compiled by the old build are dropped.
 
 ## Play
 
-Open `out/macos/Burnout Paradise.app` (from `package-app.sh`; it needs nothing else) or
-`out/macos/BurnoutPR.app`. On first start the latter it asks for the game folder (the one with
-`BurnoutParadise.exe`) and remembers it. Or run the binary directly:
+Open `out/macos/BurnoutPR.app` (or `out/macos/Burnout Paradise.app` from `package-app.sh`). The
+launcher window comes up first, with two buttons: **Play** starts one game, **Play Split Screen**
+starts the saved [split-screen](#split-screen) group. Its tabs:
+
+- **Game:** the game lives inside the app (`Contents/Resources/game`). Until it is there, the tab
+  shows a drop box: drag the folder with `BurnoutParadise.exe` (or a folder up to three levels above
+  it) onto it, or click it to choose one. The folder is **moved** into the app, not copied. The tab
+  also picks the online server (the public one, this Mac for split screen, another, or offline),
+  skipping the intro videos, window or full screen, and the controller.
+- **Split Screen:** 2 to 8 players and the extra players' online names, kept for next time.
+- **Graphics:** resolution, aspect ratio, quality preset or custom shadows, motion blur, textures,
+  reflections and SSAO, anti-aliasing, brightness, contrast. There is one set for Play and one per
+  split-screen player count, so eight copies can run on Low while one game stays on High; the Play
+  buttons write them into every copy's `config.ini`.
+
+Untick "Show this launcher" to start straight away with what was played last; hold Option while
+starting to get the launcher back.
+
+### From a terminal
 
 ```sh
-out/macos/burnout-mac --game "/path/to/Burnout Paradise The Ultimate Box"
+out/macos/burnout-mac                                                   # the launcher
+out/macos/burnout-mac --game "/path/to/Burnout Paradise The Ultimate Box" # straight into the game
 ```
+
+Any option skips the launcher. Without `--game` the game comes from the app, then the folder chosen
+last time, then a folder picker.
 
 | Option | Effect |
 | --- | --- |
-| `--game <dir>` | game folder (otherwise the remembered one, or a folder picker) |
+| `--game <dir>` | game folder (otherwise the one in the app, the remembered one, or a folder picker) |
 | `--user <dir>` | saves, caches and log; default `~/Library/Application Support/BurnoutPR` |
 | `--nls <file>` | path to `c_1252.nls` (`sortdefault.nls` must sit next to it) |
 | `--fullscreen`, `--windowed` | start in native full screen or in a window (the choice is remembered) |
@@ -91,23 +126,9 @@ out/macos/burnout-mac --game "/path/to/Burnout Paradise The Ultimate Box"
 | `--auto-enter` | press Enter every 1.5 s until a key is pressed or 75 s pass, through the start screens (unattended tests only: it also confirms car choice and entering the world) |
 | `--online-server <host>[:<port>]` \| `off` | online server for this run; see [Online play](#online-play) |
 | `--pad <1-8>` \| `off` | which game controller this copy reads: the n-th connected (default 1); `off` reads none |
-| `--tile <i>/<n>` | borderless window on part <i> of the screen split <n> ways (n up to 4); see [Split screen](#split-screen) |
-| `--mute` | play no sound (for the extra copies in a split screen) |
-
-**Launcher:** started without options (the app from Finder, or `burnout-mac` alone), the game first
-shows a launcher window with two buttons: **Play** starts one game, **Play Split Screen** starts the
-saved [split-screen](#split-screen) group. The game lives inside the app
-(`Contents/Resources/game`): until it is there, the Game tab shows a drop box; drag the folder with
-`BurnoutParadise.exe` (or a folder up to three levels above it) onto it, or click it, and the folder
-is moved into the app. The Game tab also sets the online server (public, this Mac for split screen,
-another, or offline), skipping the intro videos, window or full screen and the controller. The Split
-Screen tab keeps the group: 2 to 8 players and the extra players' online names, saved for next time.
-The Graphics tab (resolution, aspect ratio, quality preset or custom shadows, motion blur, textures,
-reflections and SSAO, anti-aliasing, brightness, contrast) has one set for Play and one per
-split-screen player count, so eight copies can run on Low while one game stays on High; the Play
-buttons write them into every copy's `config.ini`. Untick "Show this launcher" to start straight
-away with what was played last; hold Option while starting to get it back. Any command-line option
-skips the launcher.
+| `--tile <i>/<n>` | borderless window on part <i> of the screen split <n> ways (n up to 8); see [Split screen](#split-screen) |
+| `--mute` | play no sound |
+| `--music-off`, `--tips-off` | start with the music volume at 0 / the Tips option off (the extra split-screen copies) |
 
 The first start is slow: the JIT translates the game's code and every shader is compiled once. Both
 are cached in the user folder, so later starts are fast. When the app is not started from a
@@ -124,6 +145,8 @@ project's public server `burnout.ratbum.com` by default. Every TCP connection le
 a TLS 1.3 tunnel with standard certificate checks (`macos/mac_tunnel.m`); the game's own SSL 3.0
 never leaves the machine. Sign up from the game's own "create account" screen.
 
+The launcher's Game tab picks the server for Play and Play Split Screen. From a terminal:
+
 ```sh
 out/macos/burnout-mac --online-server burnout.example.com                # another server, this run
 defaults write dev.plum.burnoutport.macos OnlineServer burnout.example.com # BurnoutPR.app, for good
@@ -138,16 +161,18 @@ test clients: [docs/ONLINE-CLIENTS.md](docs/ONLINE-CLIENTS.md),
 ### Split screen
 
 The game itself has no split screen, so this runs one copy of the game per player, all signed in to
-the online server and joined to the same online Freeburn:
+the online server and joined to the same online Freeburn. In the launcher, set the group once in the
+Split Screen tab (2 to 8 players, their names), pick the server in the Game tab, and press **Play
+Split Screen**. From a terminal:
 
 ```sh
-macos/splitscreen.sh 2 --game "<game folder>"     # 2 to 4 players
+macos/splitscreen.sh 2 --game "<game folder>"     # 2 to 8 players
 ```
 
 Each copy gets a borderless window on its part of the screen, its own controller and its own user
-folder; sign each in with a different account and pick online Freeburn in each. The copies join the
-same game and link up, but one copy crashes a few seconds later (being worked on). Details,
-controllers, keyboard and troubleshooting:
+folder. Extra players get a copy of player 1's save and sign in by themselves as companions of
+player 1's account. The copies join the same game and drive together; this is still
+experimental. Details, servers, controllers, keyboard and troubleshooting:
 [docs/SPLIT-SCREEN.md](docs/SPLIT-SCREEN.md).
 
 ## Settings (`port.env`)
