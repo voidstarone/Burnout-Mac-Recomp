@@ -154,7 +154,7 @@ impl<E: Entropy> LobbySession<E> {
         let verified = match request.credentials {
             Credentials::Password { name, encoded_password } => self.check_password(&name, &encoded_password),
             Credentials::Token(token) => self.check_token(&token),
-            Credentials::Companion { owner_token, slot } => self.check_companion(&owner_token, slot),
+            Credentials::Companion { owner_token, slot, name } => self.check_companion(&owner_token, slot, name.as_ref()),
         };
         let Some(account) = verified else {
             return Ok(vec![AuthReply::Refused.to_packet()]);
@@ -231,17 +231,18 @@ impl<E: Entropy> LobbySession<E> {
         account
     }
 
-    /// The owner's companion account for `slot`, when `owner_token` is a
-    /// valid login token of the owner. The owner's token stays usable;
-    /// failures count against the address like a wrong password.
-    fn check_companion(&self, owner_token: &LoginToken, slot: CompanionSlot) -> Option<VerifiedAccount> {
+    /// The owner's companion account for `slot` (named `name` when that is
+    /// free), when `owner_token` is a valid login token of the owner. The
+    /// owner's token stays usable; failures count against the address like a
+    /// wrong password.
+    fn check_companion(&self, owner_token: &LoginToken, slot: CompanionSlot, name: Option<&AccountName>) -> Option<VerifiedAccount> {
         let address_key = format!("addr:{}", self.peer);
         if !self.services.logins.allowed(&[&address_key]) {
             eprintln!("security: companion login refused, throttled: {}", self.peer);
             return None;
         }
         let owner = self.services.login_tokens.owner(owner_token, self.services.wall_clock.unix_seconds());
-        let account = match owner.map(|owner| self.services.accounts.companion(owner, slot)) {
+        let account = match owner.map(|owner| self.services.accounts.companion(owner, slot, name)) {
             Some(Ok(account)) => Some(account),
             Some(Err(e)) => {
                 eprintln!("companion login for player {}: {e}", slot.get());
@@ -733,6 +734,8 @@ mod tests {
         assert!(again[0].body.starts_with(b"NAME=Racer-2\n"), "same slot, same account");
         let own_reply = handshaken_with(shared.clone()).respond(&token_auth(&own)).unwrap();
         assert!(own_reply[0].body.starts_with(b"NAME=Racer-2\n"), "the companion's own token");
+        let named = handshaken_with(shared.clone()).respond(&token_auth(&format!("{owner}-2-Sam"))).unwrap();
+        assert!(named[0].body.starts_with(b"NAME=Sam\n"), "a name in the request renames the companion");
         let owner_reply = handshaken_with(shared.clone()).respond(&token_auth(&owner)).unwrap();
         assert!(owner_reply[0].body.starts_with(b"NAME=Racer\n"), "the owner's token still signs the owner in");
 

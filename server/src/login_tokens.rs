@@ -40,9 +40,12 @@ const MAX_FILE_LEN: u64 = 16 * 1024 * 1024;
 pub struct LoginToken([u8; TOKEN_LEN]);
 
 impl LoginToken {
+    /// Length of the hex form the game saves and sends.
+    pub const TEXT_LEN: usize = TOKEN_LEN * 2;
+
     /// Parses the 64 hex digits the game sends back.
     pub fn parse(text: &[u8]) -> Option<Self> {
-        if text.len() != TOKEN_LEN * 2 {
+        if text.len() != Self::TEXT_LEN {
             return None;
         }
         let mut bytes = [0u8; TOKEN_LEN];

@@ -5,7 +5,7 @@
 
 use super::fields::{percent_decode, FieldError, FieldLimits, Fields};
 use super::packet::{Packet, Tag};
-use crate::accounts::CompanionSlot;
+use crate::accounts::{AccountName, CompanionSlot};
 use crate::login_tokens::LoginToken;
 use std::fmt;
 use std::net::Ipv4Addr;
@@ -493,11 +493,12 @@ pub enum Credentials {
     },
     /// A token from an earlier `auth` reply (crate::login_tokens).
     Token(LoginToken),
-    /// `TOKEN=<owner's token>-<slot>`: sign in as the owner's companion
-    /// account for that slot (split screen). The split-screen launcher
-    /// writes this into the extra player's saved token; the reply's token
-    /// replaces it with the companion's own.
-    Companion { owner_token: LoginToken, slot: CompanionSlot },
+    /// `TOKEN=<owner's token>-<slot>[-<name>]`: sign in as the owner's
+    /// companion account for that slot (split screen), named `name` when
+    /// given and free. The split-screen launcher writes this into the extra
+    /// player's saved token; the reply's token replaces it with the
+    /// companion's own.
+    Companion { owner_token: LoginToken, slot: CompanionSlot, name: Option<AccountName> },
 }
 
 impl std::fmt::Debug for Credentials {
@@ -507,9 +508,12 @@ impl std::fmt::Debug for Credentials {
                 f.debug_struct("Password").field("name", &String::from_utf8_lossy(name)).finish_non_exhaustive()
             }
             Credentials::Token(token) => f.debug_tuple("Token").field(token).finish(),
-            Credentials::Companion { owner_token, slot } => {
-                f.debug_struct("Companion").field("owner_token", owner_token).field("slot", slot).finish()
-            }
+            Credentials::Companion { owner_token, slot, name } => f
+                .debug_struct("Companion")
+                .field("owner_token", owner_token)
+                .field("slot", slot)
+                .field("name", &name.as_ref().map(AccountName::as_str))
+                .finish(),
         }
     }
 }
@@ -542,15 +546,23 @@ impl AuthRequest {
         Ok(Self { credentials: Credentials::Password { name: name.to_vec(), encoded_password } })
     }
 
-    /// A saved token, or a companion request: a token, `-` and a slot digit.
+    /// A saved token, or a companion request: a token, `-`, a slot digit
+    /// and optionally `-` and the companion's name.
     fn parse_token(text: &[u8]) -> Option<Credentials> {
-        match text {
-            [token @ .., b'-', slot] => Some(Credentials::Companion {
-                owner_token: LoginToken::parse(token)?,
-                slot: CompanionSlot::new(slot.checked_sub(b'0')?)?,
-            }),
-            token => LoginToken::parse(token).map(Credentials::Token),
+        if text.len() <= LoginToken::TEXT_LEN {
+            return LoginToken::parse(text).map(Credentials::Token);
         }
+        let (token, request) = text.split_at(LoginToken::TEXT_LEN);
+        let (slot, name) = match request {
+            [b'-', slot] => (*slot, None),
+            [b'-', slot, b'-', name @ ..] => (*slot, Some(AccountName::parse(name).ok()?)),
+            _ => return None,
+        };
+        Some(Credentials::Companion {
+            owner_token: LoginToken::parse(token)?,
+            slot: CompanionSlot::new(slot.checked_sub(b'0')?)?,
+            name,
+        })
     }
 }
 
@@ -1177,10 +1189,19 @@ SKU=PC\nSLUS=07604772/US\nSDKVERS=6.4.0.0\nBUILDDATE=\"Feb  2 2009\"\n\0";
         let request = parse(&format!("{hex}-3")).unwrap();
         assert_eq!(
             request.credentials,
-            Credentials::Companion { owner_token: LoginToken::parse(hex.as_bytes()).unwrap(), slot: CompanionSlot::new(3).unwrap() }
+            Credentials::Companion { owner_token: LoginToken::parse(hex.as_bytes()).unwrap(), slot: CompanionSlot::new(3).unwrap(), name: None }
+        );
+        assert_eq!(
+            parse(&format!("{hex}-4-Sam-the_2nd")).unwrap().credentials,
+            Credentials::Companion {
+                owner_token: LoginToken::parse(hex.as_bytes()).unwrap(),
+                slot: CompanionSlot::new(4).unwrap(),
+                name: Some(AccountName::parse(b"Sam-the_2nd").unwrap()),
+            }
         );
         assert!(!format!("{request:?}").contains("cdcd"), "Debug must not show the token");
-        for bad in [format!("{hex}-1"), format!("{hex}-9"), format!("{hex}-x"), format!("{hex}2"), format!("{hex}--2"), "ab-2".into()] {
+        for bad in [format!("{hex}-1"), format!("{hex}-9"), format!("{hex}-x"), format!("{hex}2"), format!("{hex}--2"), "ab-2".into(),
+            format!("{hex}-2-"), format!("{hex}-2-x"), format!("{hex}-2-2bad"), format!("{hex}-2-admin"), format!("{hex}-2Sam"), format!("{hex}-2-Bad!name")] {
             assert_eq!(parse(&bad), Err(MessageError::BadField("TOKEN")), "{bad}");
         }
     }

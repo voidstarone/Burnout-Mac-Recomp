@@ -189,8 +189,15 @@ pub trait AccountStore: Send + Sync {
     /// (a login token).
     fn find(&self, id: UserId) -> Option<VerifiedAccount>;
     /// `owner`'s companion account for `slot`, created on first use. The
-    /// caller has proved the owner's identity.
-    fn companion(&self, owner: UserId, slot: CompanionSlot) -> Result<VerifiedAccount, AccountError>;
+    /// caller has proved the owner's identity. With `wanted`, the account is
+    /// created with that name, or renamed to it, when nobody else has it;
+    /// otherwise it keeps (or gets) a name made from the owner's.
+    fn companion(
+        &self,
+        owner: UserId,
+        slot: CompanionSlot,
+        wanted: Option<&AccountName>,
+    ) -> Result<VerifiedAccount, AccountError>;
 }
 
 struct Account {
@@ -381,12 +388,17 @@ impl<E: Entropy + Send> AccountStore for MemoryAccounts<E> {
         accounts.values().find(|account| account.id == id).map(Account::verified)
     }
 
-    fn companion(&self, owner: UserId, slot: CompanionSlot) -> Result<VerifiedAccount, AccountError> {
+    fn companion(
+        &self,
+        owner: UserId,
+        slot: CompanionSlot,
+        wanted_name: Option<&AccountName>,
+    ) -> Result<VerifiedAccount, AccountError> {
         let wanted = CompanionOf { owner, slot };
         let owner_name = {
-            let accounts = self.accounts.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(existing) = accounts.values().find(|account| account.companion_of == Some(wanted)) {
-                return Ok(existing.verified());
+            let mut accounts = self.accounts.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = self.existing_companion(&mut accounts, wanted, wanted_name) {
+                return Ok(existing);
             }
             match accounts.values().find(|account| account.id == owner) {
                 Some(account) if account.companion_of.is_none() => account.name.clone(),
@@ -397,10 +409,10 @@ impl<E: Entropy + Send> AccountStore for MemoryAccounts<E> {
         let password_hash = self.unusable_hash()?;
         let mut accounts = self.accounts.lock().unwrap_or_else(|e| e.into_inner());
         // Another connection may have made it while the hash was computed.
-        if let Some(existing) = accounts.values().find(|account| account.companion_of == Some(wanted)) {
-            return Ok(existing.verified());
+        if let Some(existing) = self.existing_companion(&mut accounts, wanted, wanted_name) {
+            return Ok(existing);
         }
-        for name in companion_names(&owner_name, slot) {
+        for name in wanted_name.cloned().into_iter().chain(companion_names(&owner_name, slot)) {
             match self.insert(&mut accounts, &name, password_hash.clone(), Some(wanted)) {
                 Ok(id) => return Ok(VerifiedAccount { name, id }),
                 Err(AccountError::NameTaken) => continue,
@@ -408,6 +420,45 @@ impl<E: Entropy + Send> AccountStore for MemoryAccounts<E> {
             }
         }
         Err(AccountError::NameTaken)
+    }
+}
+
+impl<E: Entropy + Send> MemoryAccounts<E> {
+    /// The companion account `wanted` when it exists, renamed to
+    /// `wanted_name` first when that differs and is free.
+    fn existing_companion(
+        &self,
+        accounts: &mut HashMap<String, Account>,
+        wanted: CompanionOf,
+        wanted_name: Option<&AccountName>,
+    ) -> Option<VerifiedAccount> {
+        let current = accounts.values().find(|account| account.companion_of == Some(wanted))?.name.clone();
+        if let Some(new_name) = wanted_name.filter(|name| name.as_str() != current.as_str()) {
+            if let Err(e) = self.rename(accounts, &current, new_name) {
+                eprintln!("companion {} keeps its name, not renamed to {}: {e}", current.as_str(), new_name.as_str());
+            }
+        }
+        accounts.values().find(|account| account.companion_of == Some(wanted)).map(Account::verified)
+    }
+
+    /// Gives the account `from` the name `to`, saving the file; nothing
+    /// changes when `to` belongs to another account or the save fails.
+    fn rename(&self, accounts: &mut HashMap<String, Account>, from: &AccountName, to: &AccountName) -> Result<(), AccountError> {
+        if to.key() != from.key() && accounts.contains_key(&to.key()) {
+            return Err(AccountError::NameTaken);
+        }
+        let mut account = accounts.remove(&from.key()).ok_or_else(|| AccountError::Internal("renamed account vanished".into()))?;
+        account.name = to.clone();
+        accounts.insert(to.key(), account);
+        if let Some(path) = &self.file {
+            if let Err(e) = save_file(path, accounts) {
+                let mut account = accounts.remove(&to.key()).expect("just inserted");
+                account.name = from.clone();
+                accounts.insert(from.key(), account);
+                return Err(e);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -598,12 +649,12 @@ mod tests {
         let store = MemoryAccounts::new(FixedEntropy(9));
         let owner = store.create(&AccountName::parse(b"Racer").unwrap(), &password(b"pw")).unwrap();
         let two = CompanionSlot::new(2).unwrap();
-        let first = store.companion(owner, two).unwrap();
+        let first = store.companion(owner, two, None).unwrap();
         assert_eq!(first.name.as_str(), "Racer-2");
-        assert_eq!(store.companion(owner, two).unwrap(), first, "same slot, same account");
-        assert_eq!(store.companion(owner, CompanionSlot::new(3).unwrap()).unwrap().name.as_str(), "Racer-3");
-        assert!(matches!(store.companion(first.id, two), Err(AccountError::NotAnOwner)));
-        assert!(matches!(store.companion(UserId::new(99).unwrap(), two), Err(AccountError::NotAnOwner)));
+        assert_eq!(store.companion(owner, two, None).unwrap(), first, "same slot, same account");
+        assert_eq!(store.companion(owner, CompanionSlot::new(3).unwrap(), None).unwrap().name.as_str(), "Racer-3");
+        assert!(matches!(store.companion(first.id, two, None), Err(AccountError::NotAnOwner)));
+        assert!(matches!(store.companion(UserId::new(99).unwrap(), two, None), Err(AccountError::NotAnOwner)));
         assert_eq!(store.verify(&first.name, &password(b"pw")), None);
         assert_eq!(CompanionSlot::new(1), None);
         assert_eq!(CompanionSlot::new(9), None);
@@ -613,10 +664,34 @@ mod tests {
     fn companion_names_fit_and_avoid_taken_names() {
         let store = MemoryAccounts::new(FixedEntropy(9));
         let long = store.create(&AccountName::parse(b"Sixteen_letters_").unwrap(), &password(b"pw")).unwrap();
-        assert_eq!(store.companion(long, CompanionSlot::new(4).unwrap()).unwrap().name.as_str(), "Sixteen_letter-4");
+        assert_eq!(store.companion(long, CompanionSlot::new(4).unwrap(), None).unwrap().name.as_str(), "Sixteen_letter-4");
         let owner = store.create(&AccountName::parse(b"Amy").unwrap(), &password(b"pw")).unwrap();
         store.create(&AccountName::parse(b"amy-2").unwrap(), &password(b"pw")).unwrap();
-        assert_eq!(store.companion(owner, CompanionSlot::new(2).unwrap()).unwrap().name.as_str(), "Amy-2-1");
+        assert_eq!(store.companion(owner, CompanionSlot::new(2).unwrap(), None).unwrap().name.as_str(), "Amy-2-1");
+    }
+
+    #[test]
+    fn companions_take_the_name_asked_for_and_can_be_renamed() {
+        let path = scratch_file("companion-names");
+        let store = MemoryAccounts::open(FixedEntropy(9), &path).unwrap();
+        let owner = store.create(&AccountName::parse(b"Racer").unwrap(), &password(b"pw")).unwrap();
+        store.create(&AccountName::parse(b"Taken").unwrap(), &password(b"pw")).unwrap();
+        let two = CompanionSlot::new(2).unwrap();
+        let name = |text: &[u8]| AccountName::parse(text).unwrap();
+
+        let first = store.companion(owner, two, Some(&name(b"Sam"))).unwrap();
+        assert_eq!(first.name.as_str(), "Sam");
+        let renamed = store.companion(owner, two, Some(&name(b"Alex"))).unwrap();
+        assert_eq!((renamed.name.as_str(), renamed.id), ("Alex", first.id), "same account, new name");
+        assert!(fs::read_to_string(&path).unwrap().contains("Alex 3 "));
+        assert_eq!(store.companion(owner, two, Some(&name(b"taken"))).unwrap().name.as_str(), "Alex", "another's name is refused");
+        assert_eq!(store.companion(owner, two, None).unwrap().name.as_str(), "Alex", "no name keeps the current one");
+        assert_eq!(store.companion(owner, two, Some(&name(b"ALEX"))).unwrap().name.as_str(), "ALEX", "case alone may change");
+
+        let three = CompanionSlot::new(3).unwrap();
+        assert_eq!(store.companion(owner, three, Some(&name(b"Taken"))).unwrap().name.as_str(), "Racer-3", "falls back to the owner's");
+        let reopened = MemoryAccounts::open(FixedEntropy(9), &path).unwrap();
+        assert_eq!(reopened.companion(owner, two, None).unwrap().name.as_str(), "ALEX");
     }
 
     #[test]
@@ -624,10 +699,10 @@ mod tests {
         let path = scratch_file("companion");
         let store = MemoryAccounts::open(FixedEntropy(9), &path).unwrap();
         let owner = store.create(&AccountName::parse(b"Racer").unwrap(), &password(b"pw")).unwrap();
-        let companion = store.companion(owner, CompanionSlot::new(2).unwrap()).unwrap();
+        let companion = store.companion(owner, CompanionSlot::new(2).unwrap(), None).unwrap();
         assert!(fs::read_to_string(&path).unwrap().contains(" companion=1/2\n"));
         let reopened = MemoryAccounts::open(FixedEntropy(9), &path).unwrap();
-        assert_eq!(reopened.companion(owner, CompanionSlot::new(2).unwrap()).unwrap(), companion);
+        assert_eq!(reopened.companion(owner, CompanionSlot::new(2).unwrap(), None).unwrap(), companion);
         assert_eq!(reopened.len(), 2);
         let text = fs::read_to_string(&path).unwrap();
         for bad in ["companion=1/9", "companion=x/2", "friend=1/2", "companion=1/2 extra"] {
