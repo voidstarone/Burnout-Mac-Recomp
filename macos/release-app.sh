@@ -6,7 +6,7 @@
 # First: ./macos/build-dxvk-macos.sh and ./macos/build-vkd3d-macos.sh.
 #
 # Builds the committed HEAD, not the working tree: a clean worktree in
-# out/release/src (third_party/ linked in from this tree), with the JIT, the
+# out/release/src (third_party/ linked in from this tree), where the JIT, the
 # server and the host built from scratch in out/release, so uncommitted edits
 # never reach a release and the everyday builds in jit/target, server/target
 # and out/macos are untouched.
@@ -52,16 +52,16 @@ RUSTFLAGS="--remap-path-prefix=$HOME=/home --remap-path-prefix=$CARGO_HOME_DIR=/
 export RUSTFLAGS
 
 echo "== JIT"
-(cd jit && CARGO_TARGET_DIR=$REL/target-jit cargo build --release --target aarch64-apple-darwin)
+(cd jit && CARGO_TARGET_DIR=$SRC/target-jit cargo build --release --target aarch64-apple-darwin)
 echo "== server"
-(cd server && CARGO_TARGET_DIR=$REL/target-server cargo build --release)
+(cd server && CARGO_TARGET_DIR=$SRC/target-server cargo build --release)
 echo "== host"
 sh macos/build-macos.sh "$SRC/third_party/dxvk/include" \
-    "$REL/target-jit/aarch64-apple-darwin/release/libubjit.a" "$BUILD"
+    "$SRC/target-jit/aarch64-apple-darwin/release/libubjit.a" "$BUILD"
 echo "== app"
 rm -rf "$APP"
 sh macos/make-app.sh --out "$BUILD" --moltenvk "$MVK" \
-    --server "$REL/target-server/release/paradise-server"
+    --server "$SRC/target-server/release/paradise-server"
 
 # Nothing of the game and nothing that names this machine's user.
 for path in "$APP/Contents/Resources/game" "$APP/Contents/Resources/nls"; do
