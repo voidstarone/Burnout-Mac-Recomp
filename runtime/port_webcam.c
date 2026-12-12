@@ -75,6 +75,7 @@ static const uint8_t k_iids[3][16] = {
 
 static uint32_t g_refs;
 static int g_running;
+static int g_failed; /* Run could not start capture, or capture gave up */
 static uint64_t g_serial;
 
 static int have_camera(void) {
@@ -123,6 +124,7 @@ static int open_camera(uint32_t *next_va, int *abandoned) {
     name[sizeof(name) - 1] = 0;
     memcpy((void *)ADDR(webcam + W_NAME), name, strlen(name) + 1);
     MEM32(webcam + W_MEDIA_CONTROL) = create_media_control();
+    g_failed = 0;
     MEM8(webcam + W_STARTING) = 1;
     MEM32(webcam + W_PRESENT) = 1;
     MEM8(webcam + W_OPEN) = 1;
@@ -130,15 +132,30 @@ static int open_camera(uint32_t *next_va, int *abandoned) {
     return complete(4, 1, next_va);
 }
 
+/* The camera will never deliver a frame (access refused, or it could not be
+ * opened): mark the webcam absent, as the original does when DirectShow
+ * reports the device lost. The game then stops asking for frames and the
+ * photo uses its own picture instead of the never-filled (white) frame. */
+static void lose_camera(uint32_t webcam) {
+    stop_capture();
+    g_failed = 0;
+    MEM32(webcam + W_FRAME) = 0xFFFFFFFFu;
+    MEM32(webcam + W_PRESENT) = 0;
+    fprintf(stderr, "PORT_WEBCAM camera unavailable; the photo uses the game's own picture\n");
+}
+
 /* bool GetFrame(eax = Webcam *, ecx = Frame *): refresh the frame buffer and
  * let the original fill in the frame description. */
 static void refresh_frame(uint32_t webcam) {
-    if (!g_running || MEM32(webcam + W_PRESENT) != 1 || !MEM8(webcam + W_OPEN)) return;
+    if (MEM32(webcam + W_PRESENT) != 1 || !MEM8(webcam + W_OPEN)) return;
+    if (g_failed) { lose_camera(webcam); return; }
+    if (!g_running) return;
     if (MEM32(webcam + W_WIDTH) != FRAME_WIDTH || MEM32(webcam + W_HEIGHT) != FRAME_HEIGHT) return;
     uint32_t buffer = MEM32(webcam + W_BUFFERS + 4u * MEM32(webcam + W_BUFFER_INDEX));
     if (!buffer) return;
-    if (port_camera_read((uint8_t *)ADDR(buffer), FRAME_WIDTH * 4u, &g_serial))
-        MEM32(webcam + W_FRAME) += 1u; /* -1 (no frame yet) becomes 0 */
+    int read = port_camera_read((uint8_t *)ADDR(buffer), FRAME_WIDTH * 4u, &g_serial);
+    if (read < 0) lose_camera(webcam);
+    else if (read) MEM32(webcam + W_FRAME) += 1u; /* -1 (no frame yet) becomes 0 */
 }
 
 int port_webcam_hook(uint32_t va, uint32_t *next_va, int *abandoned) {
@@ -177,7 +194,10 @@ int port_webcam_call(uint32_t trap, const uint32_t *args, uint32_t *result,
         *result = g_refs;
         break;
     case MC_RUN:
-        if (!g_running) g_running = port_camera_start(FRAME_WIDTH, FRAME_HEIGHT) == 0;
+        if (!g_running) {
+            g_running = port_camera_start(FRAME_WIDTH, FRAME_HEIGHT) == 0;
+            g_failed = !g_running;
+        }
         *result = g_running ? S_OK_ : E_FAIL_;
         break;
     case MC_STOP:

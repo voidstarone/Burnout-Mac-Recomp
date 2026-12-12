@@ -11,7 +11,11 @@
  *                          sizes the game's frame buffers through the game's
  *                          own routine, and installs a minimal IMediaControl;
  *   GetFrame (0x00839E70)  copies the newest platform frame into the game's
- *                          frame buffer, then runs the original body.
+ *                          frame buffer, then runs the original body. When
+ *                          the camera will never deliver a frame (access
+ *                          refused), it marks the webcam absent as the
+ *                          original does for a lost device, so the photo uses
+ *                          the game's own picture rather than a blank frame.
  * The IMediaControl lives in guest memory with trap-address methods: Run
  * starts capture, Stop/StopWhenReady and the final Release stop it. Its other
  * methods are named stops (the game does not call them).

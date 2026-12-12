@@ -4,9 +4,11 @@
  * a private queue. Each frame is centre-cropped to 4:3 (the game's frame
  * shape), box-filtered down to the size the runtime asked for, and kept as the
  * newest frame; port_camera_read() copies it out under a lock. Access is asked
- * for the first time capture starts, not at launch. */
+ * for when the game first opens the camera (while it loads), so the answer is
+ * known before the first photo; capture itself starts only for a photo. */
 #import <AVFoundation/AVFoundation.h>
 #import <CoreVideo/CoreVideo.h>
+#import <Foundation/Foundation.h>
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
@@ -17,6 +19,8 @@ static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint8_t *g_frame;     /* newest frame, g_width * g_height * 4 */
 static uint32_t g_width, g_height;
 static uint64_t g_serial;    /* serial of g_frame; 0 = none yet */
+static int g_refused;        /* the user (or macOS) refused access this run */
+static int g_failed;         /* the current capture cannot deliver frames */
 
 @interface PortCameraSink : NSObject <AVCaptureVideoDataOutputSampleBufferDelegate>
 @end
@@ -78,15 +82,70 @@ static void scale_into(const uint8_t *src, size_t stride, uint32_t src_w, uint32
 }
 @end
 
+static void set_flag(int *flag) {
+    pthread_mutex_lock(&g_lock);
+    *flag = 1;
+    pthread_mutex_unlock(&g_lock);
+}
+
+static int get_flag(const int *flag) {
+    pthread_mutex_lock(&g_lock);
+    int value = *flag;
+    pthread_mutex_unlock(&g_lock);
+    return value;
+}
+
+/* macOS attributes camera access to the app responsible for this process: the
+ * app bundle when started from it, otherwise whatever started the bare binary
+ * (a terminal, an IDE). That app may never have been asked, and a refusal for
+ * it is not always remembered, so name it in the hint. */
+static void log_refusal(void) {
+    NSBundle *bundle = NSBundle.mainBundle;
+    NSString *app = bundle.bundleIdentifier
+        ? ([bundle objectForInfoDictionaryKey:@"CFBundleName"] ?: bundle.bundleIdentifier) : nil;
+    if (app)
+        fprintf(stderr, "PORT_CAMERA access refused for %s; allow it in System Settings > "
+                "Privacy & Security > Camera. The licence photo uses the game's own picture.\n",
+                app.UTF8String);
+    else
+        fprintf(stderr, "PORT_CAMERA access refused: macOS asks on behalf of the app that started "
+                "burnout-mac (a terminal, say); allow that app in System Settings > Privacy & "
+                "Security > Camera, or start BurnoutPR.app. The licence photo uses the game's own "
+                "picture.\n");
+}
+
+/* Records a refusal once per run; later opens report no camera. */
+static void refuse(void) {
+    pthread_mutex_lock(&g_lock);
+    int first = !g_refused;
+    g_refused = 1;
+    g_failed = 1;
+    pthread_mutex_unlock(&g_lock);
+    if (first) log_refusal();
+}
+
 static int access_refused(void) {
     AVAuthorizationStatus s = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo];
-    return s == AVAuthorizationStatusDenied || s == AVAuthorizationStatusRestricted;
+    if (s == AVAuthorizationStatusDenied || s == AVAuthorizationStatusRestricted) refuse();
+    return get_flag(&g_refused);
+}
+
+/* Asks for access when the user has not decided yet (macOS shows its prompt
+ * once; concurrent requests share it). `granted` runs when access is given. */
+static void request_access(void (^granted)(void)) {
+    [AVCaptureDevice requestAccessForMediaType:AVMediaTypeVideo completionHandler:^(BOOL ok) {
+        if (!ok) { refuse(); return; }
+        if (granted) granted();
+    }];
 }
 
 int port_camera_present(char *name, size_t name_size) {
     @autoreleasepool {
         AVCaptureDevice *device = [AVCaptureDevice defaultDeviceWithMediaType:AVMediaTypeVideo];
         if (!device || access_refused()) return 0;
+        if ([AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo] ==
+            AVAuthorizationStatusNotDetermined)
+            request_access(nil);
         if (name && name_size) {
             const char *n = device.localizedName.UTF8String ? device.localizedName.UTF8String : "Camera";
             strncpy(name, n, name_size - 1);
@@ -105,6 +164,7 @@ static void begin_session(void) {
     if (!input) {
         fprintf(stderr, "PORT_CAMERA cannot open the camera: %s\n",
                 error ? error.localizedDescription.UTF8String : "no device");
+        set_flag(&g_failed);
         return;
     }
     AVCaptureSession *session = [[AVCaptureSession alloc] init];
@@ -119,6 +179,7 @@ static void begin_session(void) {
     if (![session canAddInput:input] || ![session canAddOutput:output]) {
         [session commitConfiguration];
         fprintf(stderr, "PORT_CAMERA the camera cannot be used for capture\n");
+        set_flag(&g_failed);
         return;
     }
     [session addInput:input];
@@ -139,6 +200,7 @@ int port_camera_start(uint32_t width, uint32_t height) {
         g_width = width;
         g_height = height;
     }
+    g_failed = 0;
     pthread_mutex_unlock(&g_lock);
     static dispatch_once_t once;
     dispatch_once(&once, ^{ g_queue = dispatch_queue_create("port.camera", DISPATCH_QUEUE_SERIAL); });
@@ -148,10 +210,7 @@ int port_camera_start(uint32_t width, uint32_t height) {
         dispatch_async(g_queue, ^{ begin_session(); });
         return 0;
     }
-    [AVCaptureDevice requestAccessForMediaType:AVMediaTypeVideo completionHandler:^(BOOL granted) {
-        if (!granted) { fprintf(stderr, "PORT_CAMERA access refused\n"); return; }
-        dispatch_async(g_queue, ^{ begin_session(); });
-    }];
+    request_access(^{ dispatch_async(g_queue, ^{ begin_session(); }); });
     return 0;
 }
 
@@ -167,7 +226,9 @@ void port_camera_stop(void) {
 int port_camera_read(uint8_t *dst, uint32_t pitch, uint64_t *serial) {
     int copied = 0;
     pthread_mutex_lock(&g_lock);
-    if (g_frame && g_serial && g_serial != *serial && pitch >= g_width * 4u) {
+    if (g_failed)
+        copied = -1;
+    else if (g_frame && g_serial && g_serial != *serial && pitch >= g_width * 4u) {
         for (uint32_t y = 0; y < g_height; y++)
             memcpy(dst + (size_t)y * pitch, g_frame + (size_t)y * g_width * 4u, (size_t)g_width * 4u);
         *serial = g_serial;
