@@ -43,15 +43,46 @@ static NSSlider *percent_slider(id target, SEL action) {
     return slider;
 }
 
-/* Traffic in steps of 10 percent, from none to LAUNCHER_MAX_TRAFFIC_PERCENT. */
+/* Traffic from none to LAUNCHER_MAX_TRAFFIC_PERCENT in steps of 1 percent, a
+ * tick every 100; dragging near 100 (the game's own) snaps to it
+ * (trafficSliderMoved:). */
 static NSSlider *traffic_slider(id target, SEL action) {
     NSSlider *slider = [NSSlider sliderWithValue:LAUNCHER_DEFAULT_TRAFFIC_PERCENT minValue:0
                                         maxValue:LAUNCHER_MAX_TRAFFIC_PERCENT target:target action:action];
-    slider.numberOfTickMarks = LAUNCHER_MAX_TRAFFIC_PERCENT / 10 + 1;
-    slider.allowsTickMarkValuesOnly = YES;
-    [slider.widthAnchor constraintGreaterThanOrEqualToConstant:260].active = YES;
+    slider.numberOfTickMarks = LAUNCHER_MAX_TRAFFIC_PERCENT / 100 + 1;
+    [slider.widthAnchor constraintGreaterThanOrEqualToConstant:380].active = YES;
     return slider;
 }
+
+/* The typed traffic percentage: whole numbers only; out-of-range values are
+ * clamped by trafficFieldChanged:, not refused. */
+static NSTextField *traffic_field(id target, SEL action) {
+    NSNumberFormatter *format = [[NSNumberFormatter alloc] init];
+    format.numberStyle = NSNumberFormatterNoStyle;
+    format.allowsFloats = NO;
+    NSTextField *field = [NSTextField textFieldWithString:@""];
+    field.formatter = format;
+    field.alignment = NSTextAlignmentRight;
+    field.target = target;
+    field.action = action;
+    [field.widthAnchor constraintEqualToConstant:52].active = YES;
+    return field;
+}
+
+/* One percent up or down per click. */
+static NSStepper *traffic_stepper(id target, SEL action) {
+    NSStepper *stepper = [[NSStepper alloc] init];
+    stepper.minValue = 0;
+    stepper.maxValue = LAUNCHER_MAX_TRAFFIC_PERCENT;
+    stepper.increment = 1;
+    stepper.valueWraps = NO;
+    stepper.target = target;
+    stepper.action = action;
+    return stepper;
+}
+
+/* Within this many percent of 100 the slider lands on 100. */
+#define TRAFFIC_SNAP_PERCENT 15
 
 /* A tab page: rows of label and control, top aligned with a margin. */
 static NSView *page(NSArray<NSArray<NSView *> *> *rows) {
@@ -104,8 +135,12 @@ static NSView *page(NSArray<NSArray<NSView *> *> *rows) {
 
     /* Tweaks */
     NSButton *_clearMusicBox;
+    NSButton *_noPaintShopsBox;
     NSSlider *_trafficSlider;
-    NSTextField *_trafficValue;
+    NSTextField *_trafficField;
+    NSStepper *_trafficStepper;
+    NSButton *_trafficNearbyBox;
+    NSButton *_trafficCloseBox;
 
     /* Graphics */
     NSPopUpButton *_graphicsForPopup;   /* one game / split screen */
@@ -258,18 +293,31 @@ static NSView *page(NSArray<NSArray<NSView *> *> *rows) {
 
 - (NSView *)tweaksPage {
     _clearMusicBox = checkbox(@"Never muffle the music", self, @selector(tweaksChanged:));
-    _trafficSlider = traffic_slider(self, @selector(tweaksChanged:));
-    _trafficValue = [NSTextField labelWithString:@""];
-    _trafficValue.font = [NSFont monospacedDigitSystemFontOfSize:NSFont.systemFontSize weight:NSFontWeightRegular];
-    [_trafficValue.widthAnchor constraintGreaterThanOrEqualToConstant:40].active = YES;
-    NSStackView *traffic = [NSStackView stackViewWithViews:@[ _trafficSlider, _trafficValue ]];
+    _noPaintShopsBox = checkbox(@"Paint shops keep my car's colour", self, @selector(tweaksChanged:));
+    _trafficSlider = traffic_slider(self, @selector(trafficSliderMoved:));
+    _trafficField = traffic_field(self, @selector(trafficFieldChanged:));
+    _trafficStepper = traffic_stepper(self, @selector(trafficStepped:));
+    NSStackView *traffic = [NSStackView stackViewWithViews:@[ _trafficSlider, _trafficField, label(@"%"), _trafficStepper ]];
+    traffic.spacing = 6;
+    _trafficNearbyBox = checkbox(@"Keep the traffic near me", self, @selector(tweaksChanged:));
+    _trafficCloseBox = checkbox(@"Add traffic around me, out of sight", self, @selector(tweaksChanged:));
     return page(@[
         @[ label(@"Sound:"), _clearMusicBox ],
         @[ NSGridCell.emptyContentView, note(@"The game muffles the music behind some cars, such as the Krieger Pioneer.") ],
+        @[ label(@"Driving:"), _noPaintShopsBox ],
+        @[ NSGridCell.emptyContentView, note(@"Driving through a paint shop no longer repaints the car. Gas stations, "
+                                              @"auto repair and junkyards work as usual.") ],
         @[ label(@"Traffic:"), traffic ],
         @[ NSGridCell.emptyContentView, note(@"100% is the game's own traffic, which follows the time of day. 0% empties "
-                                              @"the roads; above 100% goes past the game's own limit. Applies to every "
-                                              @"player in split screen.") ],
+                                              @"the roads; above 100% goes past the game's own limit, up to 400 cars at "
+                                              @"once. Applies to every player in split screen.") ],
+        @[ NSGridCell.emptyContentView, _trafficNearbyBox ],
+        @[ NSGridCell.emptyContentView, note(@"Roads within about 100 m of you get twice the cars and roads beyond "
+                                              @"250 m a quarter, so more of the 400 cars are where you can see them. "
+                                              @"Experimental.") ],
+        @[ NSGridCell.emptyContentView, _trafficCloseBox ],
+        @[ NSGridCell.emptyContentView, note(@"Fills the roads 30 to 200 m behind the camera up to the traffic setting, "
+                                              @"so you never see a car appear. Experimental.") ],
     ]);
 }
 
@@ -315,8 +363,10 @@ static NSView *page(NSArray<NSArray<NSView *> *> *rows) {
     _customServerField.stringValue = _settings.customServer;
     _skipIntroBox.state = _settings.skipIntro ? NSControlStateValueOn : NSControlStateValueOff;
     _clearMusicBox.state = _settings.clearMusic ? NSControlStateValueOn : NSControlStateValueOff;
-    _trafficSlider.integerValue = _settings.trafficPercent;
-    [self updateTrafficValue];
+    _noPaintShopsBox.state = _settings.noPaintShops ? NSControlStateValueOn : NSControlStateValueOff;
+    [self showTrafficPercent:_settings.trafficPercent];
+    _trafficNearbyBox.state = _settings.trafficNearby ? NSControlStateValueOn : NSControlStateValueOff;
+    _trafficCloseBox.state = _settings.trafficClose ? NSControlStateValueOn : NSControlStateValueOff;
     [_windowPopup selectItemAtIndex:_settings.windowMode];
     [_padPopup selectItemAtIndex:_settings.padSlot ? (NSInteger)_settings.padSlot - 1 : LAUNCHER_MAX_PLAYERS];
     _showAtStartBox.state = _settings.showAtStart ? NSControlStateValueOn : NSControlStateValueOff;
@@ -473,12 +523,35 @@ static NSView *page(NSArray<NSArray<NSView *> *> *rows) {
 
 - (void)tweaksChanged:(id)sender {
     _settings.clearMusic = _clearMusicBox.state == NSControlStateValueOn;
-    _settings.trafficPercent = _trafficSlider.integerValue;
-    [self updateTrafficValue];
+    _settings.noPaintShops = _noPaintShopsBox.state == NSControlStateValueOn;
+    _settings.trafficNearby = _trafficNearbyBox.state == NSControlStateValueOn;
+    _settings.trafficClose = _trafficCloseBox.state == NSControlStateValueOn;
 }
 
-- (void)updateTrafficValue {
-    _trafficValue.stringValue = [NSString stringWithFormat:@"%ld%%", (long)_trafficSlider.integerValue];
+- (void)trafficSliderMoved:(id)sender {
+    NSInteger percent = lround(_trafficSlider.doubleValue);
+    if (labs(percent - LAUNCHER_DEFAULT_TRAFFIC_PERCENT) <= TRAFFIC_SNAP_PERCENT) percent = LAUNCHER_DEFAULT_TRAFFIC_PERCENT;
+    [self setTrafficPercent:percent];
+}
+
+- (void)trafficFieldChanged:(id)sender {
+    [self setTrafficPercent:_trafficField.integerValue];
+}
+
+- (void)trafficStepped:(id)sender {
+    [self setTrafficPercent:_trafficStepper.integerValue];
+}
+
+/* Stores the percentage (the settings clamp it) and shows what was stored. */
+- (void)setTrafficPercent:(NSInteger)percent {
+    _settings.trafficPercent = percent;
+    [self showTrafficPercent:_settings.trafficPercent];
+}
+
+- (void)showTrafficPercent:(NSInteger)percent {
+    _trafficSlider.integerValue = percent;
+    _trafficField.integerValue = percent;
+    _trafficStepper.integerValue = percent;
 }
 
 - (void)graphicsChanged:(id)sender {

@@ -17,7 +17,7 @@ NS_ASSUME_NONNULL_BEGIN
 /* Traffic as a percentage of the game's (--traffic; PORT_TRAFFIC_MAX_PERCENT
  * in runtime/port_traffic.h). 100 leaves the game's traffic alone. */
 #define LAUNCHER_DEFAULT_TRAFFIC_PERCENT 100
-#define LAUNCHER_MAX_TRAFFIC_PERCENT 300
+#define LAUNCHER_MAX_TRAFFIC_PERCENT 1000
 
 /* The project's public online server. */
 extern NSString *const LauncherPublicServer;
@@ -56,8 +56,14 @@ BOOL LauncherIsValidPlayerName(NSString *name);
 @property(nonatomic) BOOL skipIntro;
 /* Never muffle the music (--clear-music). */
 @property(nonatomic) BOOL clearMusic;
+/* Paint shops leave the car's colour as it is (--no-paint-shops). */
+@property(nonatomic) BOOL noPaintShops;
 /* Traffic: 0..LAUNCHER_MAX_TRAFFIC_PERCENT percent of the game's. */
 @property(nonatomic) NSInteger trafficPercent;
+/* Spend the traffic pool on the roads near the player (--traffic-nearby). */
+@property(nonatomic) BOOL trafficNearby;
+/* Add traffic near the player, behind the camera (--traffic-close). */
+@property(nonatomic) BOOL trafficClose;
 @property(nonatomic) LauncherWindowMode windowMode;
 /* Controller for single-player games: 1..8, 0 = none. */
 @property(nonatomic) NSUInteger padSlot;

@@ -96,8 +96,11 @@ BOOL LauncherWriteGraphics(LauncherSettings *settings, NSUInteger players, NSErr
     [arguments addObjectsFromArray:@[ @(_settings.splitPlayerCount).stringValue, @"--game", _gameFolder ]];
     if (_settings.skipIntro) [arguments addObject:@"--skip-intro"];
     if (_settings.clearMusic) [arguments addObject:@"--clear-music"];
+    if (_settings.noPaintShops) [arguments addObject:@"--no-paint-shops"];
     if (_settings.trafficPercent != LAUNCHER_DEFAULT_TRAFFIC_PERCENT)
         [arguments addObjectsFromArray:@[ @"--traffic", @(_settings.trafficPercent).stringValue ]];
+    if (_settings.trafficNearby) [arguments addObject:@"--traffic-nearby"];
+    if (_settings.trafficClose) [arguments addObject:@"--traffic-close"];
 
     [NSFileManager.defaultManager createDirectoryAtPath:LauncherUserFolder(1) withIntermediateDirectories:YES
                                              attributes:nil error:NULL];

@@ -60,6 +60,18 @@ the original behaviour stays available. The game files are not modified.
                       stays 96000 Hz. Off unless PORT_MUSIC_CLEAR=1
                       (--clear-music).
 
+  no-paint-shops      Paint shops leave the car's colour as it is. Driving
+                      through a drive-through runs 0x004FC940 (type 4 =
+                      PaintShop); its paint-shop case 0x004FCE83 repaints
+                      only when 0x004EC460 (stdcall (game), only caller
+                      0x004FCE91; no for car PBTHM01 alone) says yes. With
+                      the patch it says no, so the case leaves before the
+                      new colour, the respray message, the colour's write to
+                      the car record ([game+0x22E08]+8/+9) and the save
+                      message. Gas stations, auto repair, junkyards and
+                      "found" progress are untouched. Off unless
+                      PORT_NO_PAINT_SHOPS=1 (--no-paint-shops).
+
   traffic-density     More or less traffic. 0x0074A6E0 (ecx = traffic
                       system, eax = obj) turns the frame's density
                       (obj+0x13AB4, from 0x00511BF0) into the spawner's
@@ -67,8 +79,30 @@ the original behaviour stays available. The game files are not modified.
                       for N traffic models (+0x3EA10) unless +0x70D67 is set.
                       With the patch runtime/port_traffic.c does the same and
                       multiplies the result by PORT_TRAFFIC_PERCENT / 100
-                      (0..300, --traffic). Cars come from a 400-slot pool
+                      (0..1000, --traffic). Cars come from a 400-slot pool
                       that is checked for empty. Off at 100 (default).
+
+  traffic-nearby      The pool's cars go to the roads near the player. On
+                      entry to 0x0074AF50 (fill a road section) and 0x00749A00
+                      (time to a lane's next car), the only callers of the
+                      per-lane car count 0x0074A7C0, the spawn density
+                      +0x70DA4 is the game's times 2 for a section within
+                      100 m of the player, 0.25 from 250 m, linear between;
+                      the spawn pass 0x0074A880 notes the player position.
+                      See runtime/port_traffic_nearby.h. Off unless
+                      PORT_TRAFFIC_NEARBY=1 (--traffic-nearby).
+
+  traffic-close       Free-roam lanes near the player are topped up to the
+                      section fill's density, behind the camera. On entry to
+                      0x0074C090 (right after the frame's spawn pass), every
+                      0.25 s, runtime/port_traffic_close.c adds up to 6 cars
+                      (0x0074BCC0 for the type, 0x0074BA00 to add) on lanes
+                      of active sections, at points 30-200 m from the camera
+                      (traffic+0x71D50) and at least 8 m behind its plane
+                      (view direction +0x71D40), with 15 m of room on the
+                      lane, while more than 40 pool slots are free. See
+                      runtime/port_traffic_close.h. Off unless
+                      PORT_TRAFFIC_CLOSE=1 (--traffic-close).
 
   no-lag-kick         The session host does not kick players for a poor
                       connection (kick reason 4, 0x00800F40 called from
@@ -187,12 +221,52 @@ PATCHES = [
     ('clear-music', 0x0072D800,
      '    { extern int port_music_clear;   /* port patch clear-music (tools/port_patches.py) */\n'
      '      if (port_music_clear) MEM32(g_ecx + 0x54u) = 0x47BB8000u; }   /* 96000.0f */\n'),
+    # no-paint-shops: 0x004EC460 (stdcall (game), retl $4, al = may the
+    # paint shop repaint this car) is called only by the paint-shop case
+    # 0x004FCE83 of the drive-through effect 0x004FC940; al = 0 makes that
+    # case leave at 0x004FD171 without repainting, as it does for PBTHM01.
+    ('no-paint-shops', 0x004EC460,
+     '    { extern int port_paint_shop_skips(void);   /* port patch no-paint-shops (tools/port_patches.py) */\n'
+     '      if (port_paint_shop_skips()) { g_eax = 0; g_next = MEM32(g_esp); g_esp += 8; return; } }\n'),
     # traffic-density: runtime/port_traffic.h. 0x0074A6E0 (only caller
     # 0x00742DD5; ecx = traffic system, eax = obj; plain ret, result in
     # memory only) is replaced when PORT_TRAFFIC_PERCENT is not 100.
     ('traffic-density', 0x0074A6E0,
      '    { extern int port_traffic_replaces_density(void); extern void port_traffic_set_density(uint32_t traffic, uint32_t source);   /* port patch traffic-density (tools/port_patches.py) */\n'
      '      if (port_traffic_replaces_density()) { port_traffic_set_density(g_ecx, g_eax); g_next = MEM32(g_esp); g_esp += 4; return; } }\n'),
+    # traffic-nearby: runtime/port_traffic_nearby.h. 0x0074A880 (edi =
+    # traffic system, [esp+8] = world) is the frame's spawn pass; 0x0074AF50
+    # (stdcall: traffic, section index, world) and 0x00749A00 (esi = traffic,
+    # edx = section index) spawn on one section; 0x0074BA00 adds a car (log
+    # only). All of them then run as usual.
+    ('traffic-nearby-frame', 0x0074A880,
+     '    { extern int port_traffic_nearby_watches(void); extern void port_traffic_nearby_frame(uint32_t traffic, uint32_t world);   /* port patch traffic-nearby-frame (tools/port_patches.py) */\n'
+     '      if (port_traffic_nearby_watches()) port_traffic_nearby_frame(g_edi, MEM32(g_esp + 8u)); }\n'),
+    ('traffic-nearby-fill', 0x0074AF50,
+     '    { extern int port_traffic_nearby_enabled(void); extern void port_traffic_nearby_section(uint32_t traffic, uint32_t section_index);   /* port patch traffic-nearby-fill (tools/port_patches.py) */\n'
+     '      if (port_traffic_nearby_enabled()) port_traffic_nearby_section(MEM32(g_esp + 4u), MEM32(g_esp + 8u)); }\n'),
+    ('traffic-nearby-lane', 0x00749A00,
+     '    { extern int port_traffic_nearby_watches(void), port_traffic_nearby_enabled(void);   /* port patch traffic-nearby-lane (tools/port_patches.py) */\n'
+     '      extern void port_traffic_nearby_lane_timer(uint32_t return_va), port_traffic_nearby_section(uint32_t traffic, uint32_t section_index);\n'
+     '      if (port_traffic_nearby_watches()) port_traffic_nearby_lane_timer(MEM32(g_esp));\n'
+     '      if (port_traffic_nearby_enabled()) port_traffic_nearby_section(g_esi, g_edx); }\n'),
+    # traffic-removed: 0x00749C50 removes one car; the log counts its callers.
+    ('traffic-removed', 0x00749C50,
+     '    { extern int port_traffic_logging(void); extern void port_traffic_car_removed(uint32_t return_va);   /* port patch traffic-removed (tools/port_patches.py) */\n'
+     '      extern int port_traffic_close_enabled(void); extern void port_traffic_close_car_removed(uint32_t traffic, uint32_t slot);\n'
+     '      if (port_traffic_logging()) { port_traffic_car_removed(MEM32(g_esp));\n'
+     '          if (port_traffic_close_enabled()) port_traffic_close_car_removed(g_eax, MEM32(g_esp + 4u)); } }\n'),
+    # traffic-close: runtime/port_traffic_close.h. 0x0074C090 (stdcall
+    # (traffic), only caller 0x00748DAA, esi = world) runs right after the
+    # frame's spawn pass; the patch adds cars behind the camera and leaves
+    # every register as it was, then the original runs.
+    ('traffic-close', 0x0074C090,
+     '    { extern int port_traffic_close_enabled(void); extern void port_traffic_close_frame(uint32_t traffic, uint32_t world);   /* port patch traffic-close (tools/port_patches.py) */\n'
+     '      if (port_traffic_close_enabled()) port_traffic_close_frame(MEM32(g_esp + 4u), g_esi); }\n'),
+    # traffic-nearby-add: 0x0074BA00 adds one car; the log counts its callers.
+    ('traffic-nearby-add', 0x0074BA00,
+     '    { extern int port_traffic_nearby_watches(void); extern void port_traffic_nearby_add_car(uint32_t return_va);   /* port patch traffic-nearby-add (tools/port_patches.py) */\n'
+     '      if (port_traffic_nearby_watches()) port_traffic_nearby_add_car(MEM32(g_esp)); }\n'),
     # no-link-timeout: the connection update (0x0085C2xx..0x0085C46F) drops a
     # connected player through 0x0085B680 (cdecl; esi = connection) at
     # 0x0085C443 when the game link (connection +0xA8) is down (link +0x81 = 0)

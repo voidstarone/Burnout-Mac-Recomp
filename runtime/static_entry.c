@@ -67,6 +67,8 @@
 #include "port_webcam.h"
 #include "port_dlc.h"
 #include "port_traffic.h"
+#include "port_traffic_nearby.h"
+#include "port_traffic_close.h"
 #include "guest_file_api.h"
 #include "guest_peb.h"
 #include "guest_process_heap.h"
@@ -1262,6 +1264,7 @@ static void static_webcam_thunk(void);
 extern int port_skip_online_login, port_skip_online_args, port_skip_online_keep;
 extern int port_skip_online_error, port_auto_confirm_frames, port_no_lag_kick, port_no_link_timeout, port_music_off, port_tips_off;
 extern int port_music_clear;
+int port_paint_shop_skips(void);                /* no-paint-shops: 1 = this paint-shop visit leaves the colour */
 extern int port_realtime_ticks_enabled;         /* runtime/port_realtime.c */
 int port_link_timeout_keeps(void);              /* no-link-timeout: logs a drop, 1 = keep */
 uint32_t port_realtime_ticks(int hz);
@@ -1281,7 +1284,14 @@ static const uint32_t g_ub_override_vas[] = {
     0x0085B680u, /* no-link-timeout (when called from 0x0085C443) */
     0x0062ADF0u, /* music-off, tips-off */
     0x0072D800u, /* clear-music */
+    0x004EC460u, /* no-paint-shops */
     0x0074A6E0u, /* traffic-density (runtime/port_traffic.h) */
+    0x0074A880u, /* traffic-nearby: the frame's spawn pass (runtime/port_traffic_nearby.h) */
+    0x0074AF50u, /* traffic-nearby: fill a road section */
+    0x00749A00u, /* traffic-nearby: time to a lane's next car */
+    0x0074BA00u, /* traffic-nearby: add a car (log only) */
+    0x00749C50u, /* traffic log: remove a car (runtime/port_traffic.h) */
+    0x0074C090u, /* traffic-close: after the frame's spawn pass (runtime/port_traffic_close.h) */
     0x0051B180u, /* realtime-ticks */
     PWC_OPEN_VA, /* webcam: open the platform camera (runtime/port_webcam.h) */
     PWC_GET_FRAME_VA, /* webcam: copy the newest camera frame */
@@ -1483,11 +1493,43 @@ int ub_jit_try_host(uint32_t va, uint32_t expected_ret, uint32_t *next_va, int *
         MEM32(g_ecx + 0x54u) = 0x47BB8000u;  /* low-pass cutoff 96000.0f, the game's "no filter" value */
         return 0;                           /* run the original: it hands the voice's values to the mixer */
     }
+    if (va == 0x004EC460u && port_paint_shop_skips()) {   /* no-paint-shops: stdcall (game), "may the shop paint this car" */
+        *next_va = MEM32(g_esp);
+        g_esp += 8u;                        /* retl $4 */
+        g_eax = 0u;                         /* no: the paint-shop case 0x004FCE98 leaves without repainting */
+        return 1;
+    }
     if (va == 0x0074A6E0u && port_traffic_replaces_density()) {   /* traffic-density: ecx = traffic system, eax = source */
         port_traffic_set_density(g_ecx, g_eax);
         *next_va = MEM32(g_esp);
         g_esp += 4u;                        /* plain ret; the result is only in memory */
         return 1;
+    }
+    if (va == 0x0074A880u && port_traffic_nearby_watches()) {   /* traffic-nearby: edi = traffic system, [esp+8] = world */
+        port_traffic_nearby_frame(g_edi, MEM32(g_esp + 8u));
+        return 0;                           /* run the original spawn pass */
+    }
+    if (va == 0x0074AF50u && port_traffic_nearby_enabled()) {   /* traffic-nearby: stdcall (traffic, section, world) */
+        port_traffic_nearby_section(MEM32(g_esp + 4u), MEM32(g_esp + 8u));
+        return 0;                           /* run the original: it fills the section at the density set */
+    }
+    if (va == 0x00749A00u && port_traffic_nearby_watches()) {   /* traffic-nearby: esi = traffic, edx = section */
+        port_traffic_nearby_lane_timer(MEM32(g_esp));
+        if (port_traffic_nearby_enabled()) port_traffic_nearby_section(g_esi, g_edx);
+        return 0;                           /* run the original: it times the lane's next car */
+    }
+    if (va == 0x00749C50u && port_traffic_logging()) {   /* traffic log: which path removes a car; eax = traffic, [esp+4] = slot */
+        port_traffic_car_removed(MEM32(g_esp));
+        if (port_traffic_close_enabled()) port_traffic_close_car_removed(g_eax, MEM32(g_esp + 4u));
+        return 0;                           /* run the original */
+    }
+    if (va == 0x0074C090u && port_traffic_close_enabled()) {   /* traffic-close: stdcall (traffic), esi = world */
+        port_traffic_close_frame(MEM32(g_esp + 4u), g_esi);
+        return 0;                           /* run the original; every register is as it was */
+    }
+    if (va == 0x0074BA00u && port_traffic_nearby_watches()) {   /* traffic-nearby log: which path adds a car */
+        port_traffic_nearby_add_car(MEM32(g_esp));
+        return 0;                           /* run the original */
     }
     if (va == 0x0085B680u && MEM32(g_esp) == 0x0085C448u && port_link_timeout_keeps()) {   /* no-link-timeout */
         *next_va = MEM32(g_esp);
@@ -2239,6 +2281,20 @@ int port_music_off = 0;
 /* Port patch clear-music: the music's low-pass filter stays open
  * (PORT_MUSIC_CLEAR=1, --clear-music). */
 int port_music_clear = 0;
+/* Port patch no-paint-shops: driving through a paint shop leaves the car's
+ * colour as it is (PORT_NO_PAINT_SHOPS=1, --no-paint-shops). */
+int port_no_paint_shops = 0;
+/* no-paint-shops: the drive-through effect 0x004FC940 (only caller
+ * 0x004FBE2B) repaints in its paint-shop case 0x004FCE83 only when
+ * 0x004EC460 (only caller 0x004FCE91) says yes; the game says no for car
+ * PBTHM01 alone, and then the case leaves before the new colour (current
+ * + 1, from 0x0050C1D0), the respray message 0x6C, the colour's write to
+ * the car record ([game+0x22E08]+8/+9) and the save message 0x3F. */
+int port_paint_shop_skips(void) {
+    if (!port_no_paint_shops) return 0;
+    fprintf(stderr, "PORT_NOTE no-paint-shops: paint shop driven through, the colour stays\n");
+    return 1;
+}
 /* Port patch tips-off: the "Tips" option read from the profile is off
  * (PORT_TIPS_OFF=1, --tips-off; extra split-screen players). */
 int port_tips_off = 0;
@@ -2934,7 +2990,9 @@ static int setup_process(const char *game_root, const char *user_root,
     STEP("bridge_contexts", sb_initialize_contexts(user_root));
     { extern void port_prof_init(void); port_prof_init(); }   /* PORT_PROF=<start>:<seconds> */
     port_dlc_configure();   /* tools/port_patches.py own-dlc-car-packs: PORT_DLC_CARS=licence|always|0 */
-    port_traffic_configure();   /* tools/port_patches.py traffic-density: PORT_TRAFFIC_PERCENT=0..300 */
+    port_traffic_configure();   /* tools/port_patches.py traffic-density: PORT_TRAFFIC_PERCENT=0..1000 */
+    port_traffic_nearby_configure();   /* tools/port_patches.py traffic-nearby: PORT_TRAFFIC_NEARBY=1 */
+    port_traffic_close_configure();   /* tools/port_patches.py traffic-close: PORT_TRAFFIC_CLOSE=1 */
     {   /* tools/port_patches.py skip-online-login: no EA login prompt at start-up
          * (EA's servers are gone); PORT_ONLINE_LOGIN=1 or PORT_ONLINE_SERVER shows it again. */
         extern int port_skip_online_login;
@@ -2965,6 +3023,11 @@ static int setup_process(const char *game_root, const char *user_root,
         const char *clear = getenv("PORT_MUSIC_CLEAR");
         port_music_clear = clear && clear[0] == '1';
         if (port_music_clear) fprintf(stderr, "PORT_NOTE clear-music: the music is never muffled\n");
+    }
+    {   /* tools/port_patches.py no-paint-shops: PORT_NO_PAINT_SHOPS=1 keeps the car's colour at paint shops. */
+        const char *paint = getenv("PORT_NO_PAINT_SHOPS");
+        port_no_paint_shops = paint && paint[0] == '1';
+        if (port_no_paint_shops) fprintf(stderr, "PORT_NOTE no-paint-shops: paint shops leave the car's colour as it is\n");
     }
     {   /* tools/port_patches.py tips-off: PORT_TIPS_OFF=1 starts with the Tips option off. */
         const char *tips = getenv("PORT_TIPS_OFF");

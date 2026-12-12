@@ -130,7 +130,10 @@ last time, then a folder picker.
 | `--mute` | play no sound |
 | `--music-off`, `--tips-off` | start with the music volume at 0 / the Tips option off (the extra split-screen copies) |
 | `--clear-music` | never muffle the music (the game filters it behind some cars, such as the Krieger Pioneer); the launcher's "Never muffle the music" |
-| `--traffic <0-300>` | traffic as a percentage of the game's (default 100, the game's own); above 100 goes past the game's limit for many car models; the launcher's Traffic slider |
+| `--no-paint-shops` | driving through a paint shop leaves the car's colour as it is (gas stations, auto repair and junkyards work as usual); the launcher's "Paint shops keep my car's colour" |
+| `--traffic <0-1000>` | traffic as a percentage of the game's (default 100, the game's own); above 100 goes past the game's limit for many car models; the launcher's Traffic slider |
+| `--traffic-nearby` | spend the 400 traffic cars near you: roads within about 100 m get twice the traffic, roads beyond 250 m a quarter (experimental); `PORT_TRAFFIC_LOG=1` logs how many cars are within 75 m and 150 m; the launcher's "Keep the traffic near me" |
+| `--traffic-close` | add traffic on the roads 30 to 200 m behind the camera, where you cannot see cars appear, up to the density of the traffic setting (experimental); `PORT_TRAFFIC_LOG=1` logs the cars added and the spots refused as in view; the launcher's "Add traffic around me, out of sight" |
 
 The first start is slow: the JIT translates the game's code and every shader is compiled once. Both
 are cached in the user folder, so later starts are fast. When the app is not started from a

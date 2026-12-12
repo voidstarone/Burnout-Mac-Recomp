@@ -556,8 +556,11 @@ static int run_launcher(SingleGame *game) {
                       : settings.windowMode == LauncherWindowModeFullScreen ? 1 : -1;
     game->pad_slot = (unsigned)settings.padSlot;
     if (settings.clearMusic) setenv("PORT_MUSIC_CLEAR", "1", 1);
+    if (settings.noPaintShops) setenv("PORT_NO_PAINT_SHOPS", "1", 1);
     if (settings.trafficPercent != LAUNCHER_DEFAULT_TRAFFIC_PERCENT)
         setenv("PORT_TRAFFIC_PERCENT", @(settings.trafficPercent).stringValue.UTF8String, 1);
+    if (settings.trafficNearby) setenv("PORT_TRAFFIC_NEARBY", "1", 1);
+    if (settings.trafficClose) setenv("PORT_TRAFFIC_CLOSE", "1", 1);
     setenv("PORT_ONLINE_SERVER", settings.serverArgument.UTF8String, 1);
     return -1;
 }
@@ -581,9 +584,12 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--music-off")) setenv("PORT_MUSIC_OFF", "1", 1);
         else if (!strcmp(argv[i], "--tips-off")) setenv("PORT_TIPS_OFF", "1", 1);
         else if (!strcmp(argv[i], "--clear-music")) setenv("PORT_MUSIC_CLEAR", "1", 1);
+        else if (!strcmp(argv[i], "--no-paint-shops")) setenv("PORT_NO_PAINT_SHOPS", "1", 1);
         else if (!strcmp(argv[i], "--traffic") && i + 1 < argc) setenv("PORT_TRAFFIC_PERCENT", argv[++i], 1);
+        else if (!strcmp(argv[i], "--traffic-nearby")) setenv("PORT_TRAFFIC_NEARBY", "1", 1);
+        else if (!strcmp(argv[i], "--traffic-close")) setenv("PORT_TRAFFIC_CLOSE", "1", 1);
         else {
-            fprintf(stderr, "usage: %s [--game <game folder>] [--user <dir>] [--nls <c_1252.nls>] [--skip-intro] [--auto-enter] [--fullscreen | --windowed] [--online-server <host>[:<port>] | off] [--pad <1-8> | off] [--tile <i>/<n>] [--mute] [--music-off] [--tips-off] [--clear-music] [--traffic <0-300>]\n", argv[0]);
+            fprintf(stderr, "usage: %s [--game <game folder>] [--user <dir>] [--nls <c_1252.nls>] [--skip-intro] [--auto-enter] [--fullscreen | --windowed] [--online-server <host>[:<port>] | off] [--pad <1-8> | off] [--tile <i>/<n>] [--mute] [--music-off] [--tips-off] [--clear-music] [--no-paint-shops] [--traffic <0-1000>] [--traffic-nearby] [--traffic-close]\n", argv[0]);
             return 2;
         }
     }

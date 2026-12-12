@@ -12,7 +12,8 @@
  *
  * 0x0074A6E0 (ecx = traffic system, eax = obj; only caller 0x00742DD5, plain
  * ret, result only in memory) turns it into the density the spawner uses:
- *   +0x70D68 = d != 0                     traffic on
+ *   +0x70D68 = d == 0                     no traffic: the update (0x00748D7C)
+ *                                         then clears it (0x00744990)
  *   if +0x70D67 == 0 and |d| > FLT_EPSILON
  *       d = min(d, 0.7 - 0.4 * (N - 9) / 63)   N = +0x3EA10
  *   +0x70D94 = +0x70DA4 = d               effective density
@@ -32,15 +33,25 @@
  * density by the percentage, so 100 is the game's own traffic and 200 twice
  * what the game would put on the road, above the model cap. */
 
-#define PORT_TRAFFIC_MAX_PERCENT 300
+#define PORT_TRAFFIC_MAX_PERCENT 1000
+#define PORT_TRAFFIC_LOG_PERIOD 300u   /* frames between log lines, 5 s at 60 Hz */
 
-/* Reads PORT_TRAFFIC_PERCENT (0..PORT_TRAFFIC_MAX_PERCENT, default 100).
- * Call once at start-up. */
+/* Reads PORT_TRAFFIC_PERCENT (0..PORT_TRAFFIC_MAX_PERCENT, default 100) and
+ * PORT_TRAFFIC_LOG=1 (every 300 frames: the game's density, the density
+ * used, and how many of the 400 pool slots hold a car). Call once at
+ * start-up. */
 void port_traffic_configure(void);
 
-/* 1 when the percentage differs from 100 and the game's density routine
- * 0x0074A6E0 is replaced by port_traffic_set_density. */
+/* 1 when the percentage differs from 100 or the log is on, and the game's
+ * density routine 0x0074A6E0 is replaced by port_traffic_set_density (at
+ * 100 it computes exactly what the game does). */
 int port_traffic_replaces_density(void);
+
+/* 1 with PORT_TRAFFIC_LOG=1. */
+int port_traffic_logging(void);
+
+/* Log only: one car removed by 0x00749C50, called from return_va. */
+void port_traffic_car_removed(uint32_t return_va);
 
 /* Does what 0x0074A6E0 does, with the effective density scaled.
  * traffic = ecx, source = eax at the routine's entry. */

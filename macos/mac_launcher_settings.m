@@ -10,7 +10,10 @@ static NSString *const kServerKey = @"LauncherServer";
 static NSString *const kCustomServerKey = @"LauncherCustomServer";
 static NSString *const kSkipIntroKey = @"LauncherSkipIntro";
 static NSString *const kClearMusicKey = @"LauncherClearMusic";
+static NSString *const kNoPaintShopsKey = @"LauncherNoPaintShops";
 static NSString *const kTrafficPercentKey = @"LauncherTrafficPercent";
+static NSString *const kTrafficNearbyKey = @"LauncherTrafficNearby";
+static NSString *const kTrafficCloseKey = @"LauncherTrafficClose";
 static NSString *const kWindowModeKey = @"LauncherWindowMode";
 static NSString *const kPadSlotKey = @"LauncherPad";
 static NSString *const kSplitPlayersKey = @"LauncherSplitPlayers";
@@ -47,7 +50,8 @@ BOOL LauncherIsValidPlayerName(NSString *name) {
         _defaults = defaults;
         [_defaults registerDefaults:@{
             kServerKey: @(LauncherServerPublic), kCustomServerKey: @"", kSkipIntroKey: @NO, kClearMusicKey: @NO,
-            kTrafficPercentKey: @(LAUNCHER_DEFAULT_TRAFFIC_PERCENT),
+            kNoPaintShopsKey: @NO,
+            kTrafficPercentKey: @(LAUNCHER_DEFAULT_TRAFFIC_PERCENT), kTrafficNearbyKey: @NO, kTrafficCloseKey: @NO,
             kWindowModeKey: @(LauncherWindowModeLastUsed), kPadSlotKey: @1, kSplitPlayersKey: @2, kLastPlayedSplitKey: @NO,
             kShowAtStartKey: @YES,
         }];
@@ -73,6 +77,9 @@ BOOL LauncherIsValidPlayerName(NSString *name) {
 - (BOOL)clearMusic { return [_defaults boolForKey:kClearMusicKey]; }
 - (void)setClearMusic:(BOOL)clear { [_defaults setBool:clear forKey:kClearMusicKey]; }
 
+- (BOOL)noPaintShops { return [_defaults boolForKey:kNoPaintShopsKey]; }
+- (void)setNoPaintShops:(BOOL)off { [_defaults setBool:off forKey:kNoPaintShopsKey]; }
+
 - (NSInteger)trafficPercent {
     NSInteger value = [_defaults integerForKey:kTrafficPercentKey];
     return MIN(MAX(value, 0), LAUNCHER_MAX_TRAFFIC_PERCENT);
@@ -80,6 +87,12 @@ BOOL LauncherIsValidPlayerName(NSString *name) {
 - (void)setTrafficPercent:(NSInteger)percent {
     [_defaults setInteger:MIN(MAX(percent, 0), LAUNCHER_MAX_TRAFFIC_PERCENT) forKey:kTrafficPercentKey];
 }
+
+- (BOOL)trafficNearby { return [_defaults boolForKey:kTrafficNearbyKey]; }
+- (void)setTrafficNearby:(BOOL)nearby { [_defaults setBool:nearby forKey:kTrafficNearbyKey]; }
+
+- (BOOL)trafficClose { return [_defaults boolForKey:kTrafficCloseKey]; }
+- (void)setTrafficClose:(BOOL)close { [_defaults setBool:close forKey:kTrafficCloseKey]; }
 
 - (LauncherWindowMode)windowMode {
     NSInteger value = [_defaults integerForKey:kWindowModeKey];
