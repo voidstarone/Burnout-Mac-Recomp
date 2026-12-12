@@ -5,7 +5,7 @@ linked with libubjit.a (Cranelift lazy JIT, cargo-built for aarch64-apple-darwin
 
   build-macos-lib.py --dxvk-include DIR --jit-lib LIB [--out DIR] [-j N]
 """
-import argparse, os, subprocess, sys, time
+import argparse, os, re, subprocess, sys, time
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 
@@ -60,14 +60,32 @@ COMPAT = ['-include', str(ROOT / 'macos' / 'port_macos_compat.h')]
 srcs = runtime + cxx
 
 
+def depfile_inputs(depfile):
+    """The files a -MMD dependency file lists, or None when it is missing or unreadable."""
+    try:
+        text = depfile.read_text().replace('\\\n', ' ')
+    except OSError:
+        return None
+    _, _, inputs = text.partition(': ')
+    return [Path(name.replace('\\ ', ' ')) for name in re.split(r'(?<!\\) +', inputs.strip()) if name]
+
+
+def up_to_date(obj, src):
+    """The object is newer than its source and every header the compiler read."""
+    inputs = depfile_inputs(obj.with_suffix('.d'))
+    if not obj.exists() or inputs is None:
+        return False
+    built = obj.stat().st_mtime
+    return all(path.exists() and path.stat().st_mtime < built for path in [src, *inputs])
+
+
 def one(src):
     obj = OUT / 'obj' / (src.stem + '.o')
-    deps = [src] + ([ROOT / 'runtime/d3d9_thunk_gen.inc', ROOT / 'runtime/d3d9_thunk.h']
-                    if src.suffix == '.cpp' else [])
-    if obj.exists() and all(obj.stat().st_mtime > d.stat().st_mtime for d in deps):
+    if up_to_date(obj, src):
         return 0, obj, ''
+    depend = ['-MMD', '-MF', str(obj.with_suffix('.d'))]
     if src.suffix == '.cpp':
-        cmd = [CXX, '-O2', '-std=c++17', *COMMON, *CXX_INC, *CXX_DEFS, '-c', str(src), '-o', str(obj)]
+        cmd = [CXX, '-O2', '-std=c++17', *COMMON, *CXX_INC, *CXX_DEFS, *depend, '-c', str(src), '-o', str(obj)]
     else:
         # macOS stat: st_atim/st_mtim/st_ctim -> Darwin st_*timespec members.
         STAT_COMPAT = ['-Dst_atim=st_atimespec', '-Dst_mtim=st_mtimespec',
@@ -75,7 +93,7 @@ def one(src):
         # mac_compat.c provides the shims; force-including its header into it
         # would recurse (pthread_cond_init macro).
         extra = [] if src.name == 'mac_compat.c' else COMPAT
-        cmd = [CC, '-O2', '-std=gnu11', *COMMON, *extra, *STAT_COMPAT, *INC, *defs,
+        cmd = [CC, '-O2', '-std=gnu11', *COMMON, *extra, *STAT_COMPAT, *INC, *defs, *depend,
                '-c', str(src), '-o', str(obj)]
     r = subprocess.run(cmd, capture_output=True, text=True)
     return (0, obj, '') if r.returncode == 0 else (1, obj, r.stderr[-1500:])
