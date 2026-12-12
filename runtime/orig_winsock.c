@@ -637,8 +637,38 @@ static int ws_ioctlsocket(const uint32_t *a, uint32_t *r) { /* (s, cmd, argp) */
     fprintf(stderr, "PORT_NET ioctlsocket command 0x%08X is not mapped\n", GA(1));
     return GM_UNSUPPORTED;
 }
+/* SIO_ROUTING_INTERFACE_QUERY: the local address the host would send from to
+ * reach `to`. A UDP socket connect()ed to it picks the route without sending
+ * anything; getsockname() then reports the interface address (port 0, as on
+ * Windows). */
+static int routing_interface(const struct sockaddr_in *to, struct sockaddr_in *local) {
+    if (unreachable(to)) return WSAENETUNREACH_;
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) return (int)map_errno(errno);
+    socklen_t len = sizeof *local;
+    int failed = connect(fd, (const struct sockaddr *)to, sizeof *to) || getsockname(fd, (struct sockaddr *)local, &len);
+    int error = failed ? (int)map_errno(errno) : 0;
+    close(fd);
+    local->sin_port = 0;
+    return error;
+}
+#define SIO_ROUTING_INTERFACE_QUERY_ 0xC8000014u
 static int ws_wsa_ioctl(const uint32_t *a, uint32_t *r) {   /* (s, code, in, cbIn, out, cbOut, lpcbRet, ovl, completion) */
-    (void)r;
+    if (GA(1) == SIO_ROUTING_INTERFACE_QUERY_ && !GA(7) && !GA(8)) {
+        if (fd_of(GA(0)) < 0) FAIL(WSAENOTSOCK_);
+        struct sockaddr_in to, local;
+        int error = addr_in(GA(2), GA(3), &to);
+        if (error) FAIL(error);
+        if (!GA(4) || GA(5) < 16) FAIL(WSAEFAULT_);
+        if ((error = routing_interface(&to, &local))) FAIL(error);
+        uint32_t returned = 16;
+        uint8_t raw[16] = { 2 };
+        memcpy(raw + 2, &local.sin_port, 2); memcpy(raw + 4, &local.sin_addr, 4);
+        memcpy(G(GA(4)), raw, sizeof raw);
+        if (GA(6)) memcpy(G(GA(6)), &returned, 4);
+        *r = 0;
+        return GM_OK;
+    }
     fprintf(stderr, "PORT_NET WSAIoctl control code 0x%08X (in %u bytes, out %u bytes) is not mapped\n", GA(1), GA(3), GA(5));
     return GM_UNSUPPORTED;
 }
