@@ -72,6 +72,43 @@ the original behaviour stays available. The game files are not modified.
                       "found" progress are untouched. Off unless
                       PORT_NO_PAINT_SHOPS=1 (--no-paint-shops).
 
+  keep-speed-drive-throughs
+                      Gas stations, auto repair and paint shops leave the
+                      car's position and speed as they are. Their effect
+                      (0x004FC940 cases 2-4) and, 0.9 s later, the
+                      drive-through loop (0x004FBF12) post message 7 through
+                      0x004FD1A0 with "place the car" set; the vehicle
+                      handler 0x00486EED then asks 0x0048E5F0 (from
+                      0x0048716A) to put the car on the drive-through's axis
+                      at 60 mph, and later where it is at max(60 mph,
+                      min(entry speed, the slot's cap)). With the patch that
+                      one call is left out, as the game does when a placement
+                      is already pending; refill, repair, paint and the
+                      camera are untouched. Off unless
+                      PORT_KEEP_SPEED_DRIVE_THROUGHS=1
+                      (--keep-speed-drive-throughs).
+
+  no-drive-through-slowmo
+                      Gas stations, auto repair and paint shops play no slow
+                      motion and no camera cut. 0x004FD1A0 (called only by
+                      their effect cases and, 0.9 s later, the drive-through
+                      loop 0x004FBF12) sets the frame's time request (output
+                      +0x402C |= 4, +0x4030 = 0.526 going in, 1.0 coming
+                      out; 0x0051C620 and 0x0083A020 turn it into the
+                      simulation clock's rate) and posts message 7 (camera
+                      cut, car placement). With the patch both calls return
+                      at once, which the game itself does when its caller's
+                      flag ([game+0x19C8]+0xAC) is set; refill, repair and
+                      paint are untouched. This also keeps the car's speed.
+                      The drive-through's effect message (0x005170D0 gas
+                      0x6E, 0x00517120 repair 0x6B, 0x00517170 paint 0x6C;
+                      ecx = payload) carries a camera byte (+0x80, +0x84,
+                      +0x88) that 0x00422880 turns into the renderer's
+                      drive-through camera (+0x227B0); it is cleared first,
+                      as the game sends it when that flag is set.
+                      Off unless PORT_NO_DRIVE_THROUGH_SLOWMO=1
+                      (--no-drive-through-slowmo).
+
   traffic-density     More or less traffic. 0x0074A6E0 (ecx = traffic
                       system, eax = obj) turns the frame's density
                       (obj+0x13AB4, from 0x00511BF0) into the spawner's
@@ -228,6 +265,27 @@ PATCHES = [
     ('no-paint-shops', 0x004EC460,
      '    { extern int port_paint_shop_skips(void);   /* port patch no-paint-shops (tools/port_patches.py) */\n'
      '      if (port_paint_shop_skips()) { g_eax = 0; g_next = MEM32(g_esp); g_esp += 8; return; } }\n'),
+    # keep-speed-drive-throughs: 0x0048E5F0 (eax = vehicle, ecx = position,
+    # stack: direction, speed; retl $8) records a car placement; from
+    # 0x0048716A it is the drive-through's (message 7 with +0x2C set, sent
+    # only by 0x004FD1A0). Left out there, the car keeps its speed and line.
+    ('keep-speed-drive-throughs', 0x0048E5F0,
+     '    { extern int port_drive_through_keeps_speed(uint32_t return_va);   /* port patch keep-speed-drive-throughs (tools/port_patches.py) */\n'
+     '      if (port_drive_through_keeps_speed(MEM32(g_esp))) { g_next = MEM32(g_esp); g_esp += 12; return; } }\n'),
+    # no-drive-through-slowmo: 0x004FD1A0 (ecx = frame time request, eax =
+    # drive-through slot, esi = message queue; stack: begin/end byte, speed;
+    # retl $8) asks for the drive-through's slow motion and posts message 7.
+    ('no-drive-through-slowmo', 0x004FD1A0,
+     '    { extern int port_drive_through_skips_slowmo(void);   /* port patch no-drive-through-slowmo (tools/port_patches.py) */\n'
+     '      if (port_drive_through_skips_slowmo()) { g_next = MEM32(g_esp); g_esp += 12; return; } }\n'),
+    # no-drive-through-slowmo, camera: the effect-message posters (ecx =
+    # payload, only callers in 0x004FC940) clear its camera byte, then run.
+    *[(name, va,
+       '    { extern void port_drive_through_fx_no_camera(uint32_t va, uint32_t payload);   /* port patch %s (tools/port_patches.py) */\n'
+       '      port_drive_through_fx_no_camera(0x%08Xu, g_ecx); }\n' % (name, va))
+      for name, va in (('no-drive-through-camera-gas', 0x005170D0),
+                       ('no-drive-through-camera-repair', 0x00517120),
+                       ('no-drive-through-camera-paint', 0x00517170))],
     # traffic-density: runtime/port_traffic.h. 0x0074A6E0 (only caller
     # 0x00742DD5; ecx = traffic system, eax = obj; plain ret, result in
     # memory only) is replaced when PORT_TRAFFIC_PERCENT is not 100.

@@ -1265,6 +1265,9 @@ extern int port_skip_online_login, port_skip_online_args, port_skip_online_keep;
 extern int port_skip_online_error, port_auto_confirm_frames, port_no_lag_kick, port_no_link_timeout, port_music_off, port_tips_off;
 extern int port_music_clear;
 int port_paint_shop_skips(void);                /* no-paint-shops: 1 = this paint-shop visit leaves the colour */
+int port_drive_through_keeps_speed(uint32_t return_va);   /* keep-speed-drive-throughs: 1 = skip this placement */
+int port_drive_through_skips_slowmo(void);      /* no-drive-through-slowmo: 1 = skip this slow-motion cut */
+void port_drive_through_fx_no_camera(uint32_t va, uint32_t payload);   /* no-drive-through-slowmo: the effect message's camera byte */
 extern int port_realtime_ticks_enabled;         /* runtime/port_realtime.c */
 int port_link_timeout_keeps(void);              /* no-link-timeout: logs a drop, 1 = keep */
 uint32_t port_realtime_ticks(int hz);
@@ -1285,6 +1288,11 @@ static const uint32_t g_ub_override_vas[] = {
     0x0062ADF0u, /* music-off, tips-off */
     0x0072D800u, /* clear-music */
     0x004EC460u, /* no-paint-shops */
+    0x0048E5F0u, /* keep-speed-drive-throughs (when called from 0x0048716A) */
+    0x004FD1A0u, /* no-drive-through-slowmo */
+    0x005170D0u, /* no-drive-through-slowmo: gas-station effect message 0x6E */
+    0x00517120u, /* no-drive-through-slowmo: auto-repair effect message 0x6B */
+    0x00517170u, /* no-drive-through-slowmo: paint-shop effect message 0x6C */
     0x0074A6E0u, /* traffic-density (runtime/port_traffic.h) */
     0x0074A880u, /* traffic-nearby: the frame's spawn pass (runtime/port_traffic_nearby.h) */
     0x0074AF50u, /* traffic-nearby: fill a road section */
@@ -1498,6 +1506,20 @@ int ub_jit_try_host(uint32_t va, uint32_t expected_ret, uint32_t *next_va, int *
         g_esp += 8u;                        /* retl $4 */
         g_eax = 0u;                         /* no: the paint-shop case 0x004FCE98 leaves without repainting */
         return 1;
+    }
+    if (va == 0x0048E5F0u && port_drive_through_keeps_speed(MEM32(g_esp))) {   /* keep-speed-drive-throughs: eax = vehicle, ecx = position, [esp+4] = direction, [esp+8] = speed */
+        *next_va = MEM32(g_esp);
+        g_esp += 12u;                       /* retl $8; the placement is not requested, as when one is already pending */
+        return 1;
+    }
+    if (va == 0x004FD1A0u && port_drive_through_skips_slowmo()) {   /* no-drive-through-slowmo: ecx = frame time request, eax = slot, esi = queue, [esp+4] = begin/end, [esp+8] = speed */
+        *next_va = MEM32(g_esp);
+        g_esp += 12u;                       /* retl $8: no time scale, no message 7, as the game does when the caller's flag is set */
+        return 1;
+    }
+    if (va == 0x005170D0u || va == 0x00517120u || va == 0x00517170u) {   /* no-drive-through-slowmo: ecx = effect payload, esi = queue */
+        port_drive_through_fx_no_camera(va, g_ecx);
+        return 0;                           /* run the original: it posts the (refill/repair/paint) effect */
     }
     if (va == 0x0074A6E0u && port_traffic_replaces_density()) {   /* traffic-density: ecx = traffic system, eax = source */
         port_traffic_set_density(g_ecx, g_eax);
@@ -2295,6 +2317,66 @@ int port_paint_shop_skips(void) {
     fprintf(stderr, "PORT_NOTE no-paint-shops: paint shop driven through, the colour stays\n");
     return 1;
 }
+/* Port patch keep-speed-drive-throughs: gas stations, auto repair and paint
+ * shops leave the car's position and speed as they are
+ * (PORT_KEEP_SPEED_DRIVE_THROUGHS=1, --keep-speed-drive-throughs). */
+int port_keep_speed_drive_throughs = 0;
+/* keep-speed-drive-throughs: 0x004FD1A0 (callers: the gas, repair and
+ * paint cases of the drive-through effect 0x004FC940 on entry, mode 2;
+ * the drive-through loop 0x004FBF12 0.9 s later, mode 1) posts message 7
+ * with byte +0x2C = 1, "place the car"; the game's other message-7 posts
+ * (cinematic cameras) leave that byte 0. The vehicle handler 0x00486EED
+ * then asks 0x0048E5F0 (only from 0x0048716A) to place the car: on entry
+ * on the drive-through's axis at 60 mph ([0x010FD6D4]), on exit where it
+ * is at max(60 mph, min(entry speed, the slot's cap 0x00A79F00, 75-250
+ * mph)). 0x0048AD30 carries out the placement (ground ray, velocity =
+ * direction x speed). 0x0048E5F0 only records it (vehicle +0x880..+0x8A4)
+ * and ignores the request while one is pending, so leaving it out keeps
+ * the car as it is; refill, repair and paint are done elsewhere. */
+int port_drive_through_keeps_speed(uint32_t return_va) {
+    if (!port_keep_speed_drive_throughs || return_va != 0x0048716Fu) return 0;
+    fprintf(stderr, "PORT_NOTE keep-speed-drive-throughs: drive-through placement skipped, the car keeps its speed\n");
+    return 1;
+}
+/* Port patch no-drive-through-slowmo: gas stations, auto repair and paint
+ * shops play no slow motion and no camera cut
+ * (PORT_NO_DRIVE_THROUGH_SLOWMO=1, --no-drive-through-slowmo). */
+int port_no_drive_through_slowmo = 0;
+/* no-drive-through-slowmo: 0x004FD1A0 (callers: the gas, repair and paint
+ * cases 0x004FCC5E, 0x004FCE21, 0x004FD035 of 0x004FC940 on entry, the
+ * drive-through loop 0x004FBF12 0.9 s later; nothing else) asks for a
+ * simulation rate in the frame's time request (ecx = output +0x4024: +8 |=
+ * 4, +0xC = 0.526 on entry, 1.0 on the way out) and posts message 7: the
+ * camera's cut (0x00763B57) and the car's placement (0x00486EED). The frame
+ * update 0x0051C620 copies the request to main +0x9F734C and 0x0083A020
+ * sets the simulation clock's rate (main +0x9F72FC, +0x14; the step reads
+ * +0x9F730C) from it; the rate stays until set again. Both calls are left
+ * out, so the rate is never lowered and nothing waits to raise it. The
+ * game itself leaves out both when its caller's flag is set (0x004FC940
+ * [ebp+0x14], loop [ebp+0x1C], from [game+0x19C8]+0xAC). */
+int port_drive_through_skips_slowmo(void) {
+    if (!port_no_drive_through_slowmo) return 0;
+    fprintf(stderr, "PORT_NOTE no-drive-through-slowmo: drive-through slow motion and camera cut skipped\n");
+    return 1;
+}
+/* no-drive-through-slowmo, camera: the gas, repair and paint cases of
+ * 0x004FC940 also post an effect message with the drive-through's transform
+ * (0x005170D0 -> 0x6E, 0x00517120 -> 0x6B, 0x00517170 -> 0x6C; each called
+ * only there, ecx = 0x90-byte payload). Its camera byte (+0x80 gas, +0x84
+ * repair, +0x88 paint) is "caller's flag clear" (sete after cmpb [ebp+0x14]
+ * at 0x004FCB9A, 0x004FCCE9, 0x004FCEB4). The handler 0x00422880 (cases
+ * 0x00422E9A, 0x00422D1C, 0x00422FC4) puts the drive-through state in
+ * +0x227B4 (2 or 3) and that byte in +0x227B0, which goes to the renderer
+ * (0x00483852) until message 0x70 clears both (0x004230FB). With the byte
+ * 0, as the game sends it when the caller's flag is set, the effect stays
+ * and the camera keeps its angle. */
+void port_drive_through_fx_no_camera(uint32_t va, uint32_t payload) {
+    if (!port_no_drive_through_slowmo) return;
+    uint32_t camera = va == 0x005170D0u ? 0x80u : va == 0x00517120u ? 0x84u : 0x88u;
+    fprintf(stderr, "PORT_NOTE no-drive-through-slowmo: drive-through camera byte %u cleared (effect 0x%08X)\n",
+            (unsigned)MEM8(payload + camera), va);
+    MEM8(payload + camera) = 0u;
+}
 /* Port patch tips-off: the "Tips" option read from the profile is off
  * (PORT_TIPS_OFF=1, --tips-off; extra split-screen players). */
 int port_tips_off = 0;
@@ -3028,6 +3110,18 @@ static int setup_process(const char *game_root, const char *user_root,
         const char *paint = getenv("PORT_NO_PAINT_SHOPS");
         port_no_paint_shops = paint && paint[0] == '1';
         if (port_no_paint_shops) fprintf(stderr, "PORT_NOTE no-paint-shops: paint shops leave the car's colour as it is\n");
+    }
+    {   /* tools/port_patches.py keep-speed-drive-throughs: PORT_KEEP_SPEED_DRIVE_THROUGHS=1. */
+        const char *keep = getenv("PORT_KEEP_SPEED_DRIVE_THROUGHS");
+        port_keep_speed_drive_throughs = keep && keep[0] == '1';
+        if (port_keep_speed_drive_throughs)
+            fprintf(stderr, "PORT_NOTE keep-speed-drive-throughs: drive-throughs leave the car's speed and line as they are\n");
+    }
+    {   /* tools/port_patches.py no-drive-through-slowmo: PORT_NO_DRIVE_THROUGH_SLOWMO=1. */
+        const char *slowmo = getenv("PORT_NO_DRIVE_THROUGH_SLOWMO");
+        port_no_drive_through_slowmo = slowmo && slowmo[0] == '1';
+        if (port_no_drive_through_slowmo)
+            fprintf(stderr, "PORT_NOTE no-drive-through-slowmo: drive-throughs play no slow motion or camera cut\n");
     }
     {   /* tools/port_patches.py tips-off: PORT_TIPS_OFF=1 starts with the Tips option off. */
         const char *tips = getenv("PORT_TIPS_OFF");

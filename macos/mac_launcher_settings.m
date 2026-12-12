@@ -11,6 +11,8 @@ static NSString *const kCustomServerKey = @"LauncherCustomServer";
 static NSString *const kSkipIntroKey = @"LauncherSkipIntro";
 static NSString *const kClearMusicKey = @"LauncherClearMusic";
 static NSString *const kNoPaintShopsKey = @"LauncherNoPaintShops";
+static NSString *const kKeepSpeedDriveThroughsKey = @"LauncherKeepSpeedDriveThroughs";
+static NSString *const kNoDriveThroughSlowmoKey = @"LauncherNoDriveThroughSlowmo";
 static NSString *const kTrafficPercentKey = @"LauncherTrafficPercent";
 static NSString *const kTrafficNearbyKey = @"LauncherTrafficNearby";
 static NSString *const kTrafficCloseKey = @"LauncherTrafficClose";
@@ -50,7 +52,7 @@ BOOL LauncherIsValidPlayerName(NSString *name) {
         _defaults = defaults;
         [_defaults registerDefaults:@{
             kServerKey: @(LauncherServerPublic), kCustomServerKey: @"", kSkipIntroKey: @NO, kClearMusicKey: @NO,
-            kNoPaintShopsKey: @NO,
+            kNoPaintShopsKey: @NO, kKeepSpeedDriveThroughsKey: @NO, kNoDriveThroughSlowmoKey: @NO,
             kTrafficPercentKey: @(LAUNCHER_DEFAULT_TRAFFIC_PERCENT), kTrafficNearbyKey: @NO, kTrafficCloseKey: @NO,
             kWindowModeKey: @(LauncherWindowModeLastUsed), kPadSlotKey: @1, kSplitPlayersKey: @2, kLastPlayedSplitKey: @NO,
             kShowAtStartKey: @YES,
@@ -79,6 +81,12 @@ BOOL LauncherIsValidPlayerName(NSString *name) {
 
 - (BOOL)noPaintShops { return [_defaults boolForKey:kNoPaintShopsKey]; }
 - (void)setNoPaintShops:(BOOL)off { [_defaults setBool:off forKey:kNoPaintShopsKey]; }
+
+- (BOOL)keepSpeedDriveThroughs { return [_defaults boolForKey:kKeepSpeedDriveThroughsKey]; }
+- (void)setKeepSpeedDriveThroughs:(BOOL)keep { [_defaults setBool:keep forKey:kKeepSpeedDriveThroughsKey]; }
+
+- (BOOL)noDriveThroughSlowmo { return [_defaults boolForKey:kNoDriveThroughSlowmoKey]; }
+- (void)setNoDriveThroughSlowmo:(BOOL)off { [_defaults setBool:off forKey:kNoDriveThroughSlowmoKey]; }
 
 - (NSInteger)trafficPercent {
     NSInteger value = [_defaults integerForKey:kTrafficPercentKey];

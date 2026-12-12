@@ -97,6 +97,8 @@ BOOL LauncherWriteGraphics(LauncherSettings *settings, NSUInteger players, NSErr
     if (_settings.skipIntro) [arguments addObject:@"--skip-intro"];
     if (_settings.clearMusic) [arguments addObject:@"--clear-music"];
     if (_settings.noPaintShops) [arguments addObject:@"--no-paint-shops"];
+    if (_settings.keepSpeedDriveThroughs) [arguments addObject:@"--keep-speed-drive-throughs"];
+    if (_settings.noDriveThroughSlowmo) [arguments addObject:@"--no-drive-through-slowmo"];
     if (_settings.trafficPercent != LAUNCHER_DEFAULT_TRAFFIC_PERCENT)
         [arguments addObjectsFromArray:@[ @"--traffic", @(_settings.trafficPercent).stringValue ]];
     if (_settings.trafficNearby) [arguments addObject:@"--traffic-nearby"];

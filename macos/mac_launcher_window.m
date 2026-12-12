@@ -136,6 +136,8 @@ static NSView *page(NSArray<NSArray<NSView *> *> *rows) {
     /* Tweaks */
     NSButton *_clearMusicBox;
     NSButton *_noPaintShopsBox;
+    NSButton *_keepSpeedDriveThroughsBox;
+    NSButton *_noDriveThroughSlowmoBox;
     NSSlider *_trafficSlider;
     NSTextField *_trafficField;
     NSStepper *_trafficStepper;
@@ -294,6 +296,8 @@ static NSView *page(NSArray<NSArray<NSView *> *> *rows) {
 - (NSView *)tweaksPage {
     _clearMusicBox = checkbox(@"Never muffle the music", self, @selector(tweaksChanged:));
     _noPaintShopsBox = checkbox(@"Paint shops keep my car's colour", self, @selector(tweaksChanged:));
+    _keepSpeedDriveThroughsBox = checkbox(@"Drive-throughs keep my speed", self, @selector(tweaksChanged:));
+    _noDriveThroughSlowmoBox = checkbox(@"No slow motion at drive-throughs", self, @selector(tweaksChanged:));
     _trafficSlider = traffic_slider(self, @selector(trafficSliderMoved:));
     _trafficField = traffic_field(self, @selector(trafficFieldChanged:));
     _trafficStepper = traffic_stepper(self, @selector(trafficStepped:));
@@ -307,6 +311,13 @@ static NSView *page(NSArray<NSArray<NSView *> *> *rows) {
         @[ label(@"Driving:"), _noPaintShopsBox ],
         @[ NSGridCell.emptyContentView, note(@"Driving through a paint shop no longer repaints the car. Gas stations, "
                                               @"auto repair and junkyards work as usual.") ],
+        @[ NSGridCell.emptyContentView, _keepSpeedDriveThroughsBox ],
+        @[ NSGridCell.emptyContentView, note(@"Gas stations, auto repair and paint shops still refill, repair and paint, "
+                                              @"but no longer move the car or set its speed (the game holds it to at "
+                                              @"least 60 mph).") ],
+        @[ NSGridCell.emptyContentView, _noDriveThroughSlowmoBox ],
+        @[ NSGridCell.emptyContentView, note(@"Gas stations, auto repair and paint shops skip their slow-motion camera "
+                                              @"shot. This also keeps your speed.") ],
         @[ label(@"Traffic:"), traffic ],
         @[ NSGridCell.emptyContentView, note(@"100% is the game's own traffic, which follows the time of day. 0% empties "
                                               @"the roads; above 100% goes past the game's own limit, up to 400 cars at "
@@ -364,6 +375,8 @@ static NSView *page(NSArray<NSArray<NSView *> *> *rows) {
     _skipIntroBox.state = _settings.skipIntro ? NSControlStateValueOn : NSControlStateValueOff;
     _clearMusicBox.state = _settings.clearMusic ? NSControlStateValueOn : NSControlStateValueOff;
     _noPaintShopsBox.state = _settings.noPaintShops ? NSControlStateValueOn : NSControlStateValueOff;
+    _keepSpeedDriveThroughsBox.state = _settings.keepSpeedDriveThroughs ? NSControlStateValueOn : NSControlStateValueOff;
+    _noDriveThroughSlowmoBox.state = _settings.noDriveThroughSlowmo ? NSControlStateValueOn : NSControlStateValueOff;
     [self showTrafficPercent:_settings.trafficPercent];
     _trafficNearbyBox.state = _settings.trafficNearby ? NSControlStateValueOn : NSControlStateValueOff;
     _trafficCloseBox.state = _settings.trafficClose ? NSControlStateValueOn : NSControlStateValueOff;
@@ -524,6 +537,8 @@ static NSView *page(NSArray<NSArray<NSView *> *> *rows) {
 - (void)tweaksChanged:(id)sender {
     _settings.clearMusic = _clearMusicBox.state == NSControlStateValueOn;
     _settings.noPaintShops = _noPaintShopsBox.state == NSControlStateValueOn;
+    _settings.keepSpeedDriveThroughs = _keepSpeedDriveThroughsBox.state == NSControlStateValueOn;
+    _settings.noDriveThroughSlowmo = _noDriveThroughSlowmoBox.state == NSControlStateValueOn;
     _settings.trafficNearby = _trafficNearbyBox.state == NSControlStateValueOn;
     _settings.trafficClose = _trafficCloseBox.state == NSControlStateValueOn;
 }

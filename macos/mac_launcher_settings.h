@@ -58,6 +58,10 @@ BOOL LauncherIsValidPlayerName(NSString *name);
 @property(nonatomic) BOOL clearMusic;
 /* Paint shops leave the car's colour as it is (--no-paint-shops). */
 @property(nonatomic) BOOL noPaintShops;
+/* Drive-throughs leave the car's speed and line as they are (--keep-speed-drive-throughs). */
+@property(nonatomic) BOOL keepSpeedDriveThroughs;
+/* Drive-throughs play no slow motion or camera cut (--no-drive-through-slowmo). */
+@property(nonatomic) BOOL noDriveThroughSlowmo;
 /* Traffic: 0..LAUNCHER_MAX_TRAFFIC_PERCENT percent of the game's. */
 @property(nonatomic) NSInteger trafficPercent;
 /* Spend the traffic pool on the roads near the player (--traffic-nearby). */
