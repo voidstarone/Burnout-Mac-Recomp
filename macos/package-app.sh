@@ -48,11 +48,18 @@ if [ -z "$NLS" ]; then
     [ -n "$NLS" ] || { echo "no c_1252.nls + sortdefault.nls found: pass --nls DIR" >&2; exit 1; }
 fi
 
-# Base bundle (executable, DXVK, Info.plist, NLS), then move it into place.
-sh macos/make-app.sh --nls "$NLS"
+# Base bundle (executable, DXVK, Info.plist, NLS, MoltenVK), built in a
+# staging folder so out/macos/BurnoutPR.app (which may hold a game the
+# launcher moved into it) is left alone, then moved into place.
+STAGE=$ROOT/out/macos/.package-app
+rm -rf "$STAGE"
+mkdir -p "$STAGE"
+cp "$ROOT/out/macos/burnout-mac" "$ROOT/out/macos/libdxvk_d3d9.dylib" "$STAGE/"
+sh macos/make-app.sh --nls "$NLS" --moltenvk "$MVK" --out "$STAGE"
 rm -rf "$APP"
 mkdir -p "$(dirname "$APP")"
-mv "$ROOT/out/macos/BurnoutPR.app" "$APP"
+mv "$STAGE/BurnoutPR.app" "$APP"
+rm -rf "$STAGE"
 C="$APP/Contents"
 
 echo "copying game files from $GAME"
@@ -62,20 +69,12 @@ cp -Rc "$GAME/" "$C/Resources/game" 2>/dev/null || {
 # DirectX redistributable installers: Windows-only, never read by the game.
 rm -rf "$C/Resources/game/DirectX"
 
-# MoltenVK: mac_host.m loads Contents/Frameworks/libMoltenVK.dylib by path.
-mkdir -p "$C/Frameworks"
-cp "$(realpath "$MVK")" "$C/Frameworks/libMoltenVK.dylib"
-chmod u+w "$C/Frameworks/libMoltenVK.dylib"
-install_name_tool -id @rpath/libMoltenVK.dylib "$C/Frameworks/libMoltenVK.dylib" 2>/dev/null
-
 # App icon from the game's own icon; the app works without one.
 if sips -s format icns "$GAME/Burnout.ico" --out "$C/Resources/AppIcon.icns" >/dev/null 2>&1; then
     /usr/libexec/PlistBuddy -c "Add :CFBundleIconFile string AppIcon" "$C/Info.plist"
 fi
 
-# Re-sign: the copies above changed what make-app.sh signed.
-codesign --force --sign - "$C/Frameworks/libMoltenVK.dylib"
-codesign --force --sign - "$C/MacOS/libdxvk_d3d9.dylib"
+# Re-sign: the game files and the icon changed what make-app.sh signed.
 codesign --force --sign - "$APP"
 echo "BUILT $APP ($(du -sh "$APP" | cut -f1) apparent size)"
 echo "This app contains EA's copyrighted game files. Play it on your own Macs;"

@@ -54,7 +54,8 @@ host = ROOT / 'macos' / 'mac_host.m'
 MAC_MEM_BASE = 'RECOMP_MEM_BASE=0x8000000000ull'
 defs = ['-D' + (MAC_MEM_BASE if d.startswith('RECOMP_MEM_BASE=') else d) for d in s.DEFINES]
 defs += ['-DPORT_LAZY_JIT']
-COMMON = ['-fno-strict-aliasing', '-w']
+# -ffile-prefix-map: no build-machine paths (__FILE__, debug info) in the binary.
+COMMON = ['-fno-strict-aliasing', '-w', f'-ffile-prefix-map={ROOT}=.']
 COMPAT = ['-include', str(ROOT / 'macos' / 'port_macos_compat.h')]
 srcs = runtime + cxx
 
@@ -146,7 +147,9 @@ for name in ['mac_game_config', 'mac_launcher_settings', 'mac_launch', 'mac_game
 
 exe = OUT / 'burnout-mac'
 (OUT / 'link.rsp').write_text('\n'.join(str(o) for o in objs + [host_obj, camera_obj, window_obj, tunnel_obj, gamepad_obj, game_mode_obj, *launcher_objs]))
-r = subprocess.run([CXX, '-o', str(exe), f'@{OUT / "link.rsp"}', str(args.jit_lib.resolve()), *EXTRA_LIBS,
+# -oso_prefix: the debug map names object files relative to the tree, not by
+# this machine's absolute path.
+r = subprocess.run([CXX, '-o', str(exe), f'-Wl,-oso_prefix,{ROOT}', f'@{OUT / "link.rsp"}', str(args.jit_lib.resolve()), *EXTRA_LIBS,
                     '-framework', 'Cocoa', '-framework', 'Metal', '-framework', 'QuartzCore',
                     '-framework', 'CoreAudio', '-framework', 'AudioToolbox',
                     '-framework', 'AVFoundation', '-framework', 'CoreMedia', '-framework', 'CoreVideo',
