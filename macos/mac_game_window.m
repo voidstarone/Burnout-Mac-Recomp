@@ -13,9 +13,118 @@
 #import <Metal/Metal.h>
 #include <math.h>
 
+/* --- pointer ------------------------------------------------------------ */
+/* Hides the mouse pointer while it is over the game picture in the key window
+ * of the active app, and shows it everywhere else: over the title bar, the
+ * menu bar or Dock when they drop down over the picture, other windows, and
+ * whenever the window or the app loses focus or a menu is open. The port
+ * gives the game no mouse input, and the game hides its own cursor at
+ * start-up (SetCursor(NULL), ShowCursor(FALSE)), so a pointer over the
+ * picture only gets in the way of a controller or keyboard player.
+ * [NSCursor hide] is counted: this hides at most once and undoes its own
+ * hide, never anybody else's. */
+@interface GamePointerHider : NSObject
+- (instancetype)initWithView:(NSView *)view;
+/* Shows the pointer and stops watching; call before the view leaves its window. */
+- (void)invalidate;
+@end
+
+@implementation GamePointerHider {
+    __weak NSView *_view;
+    NSTrackingArea *_area;
+    BOOL _hidden;
+}
+
+- (instancetype)initWithView:(NSView *)view {
+    if (!(self = [super init])) return nil;
+    _view = view;
+    _area = [[NSTrackingArea alloc]
+        initWithRect:NSZeroRect
+             options:NSTrackingMouseEnteredAndExited | NSTrackingMouseMoved |
+                     NSTrackingCursorUpdate | NSTrackingActiveInKeyWindow |
+                     NSTrackingInVisibleRect
+               owner:self
+            userInfo:nil];
+    [view addTrackingArea:_area];
+
+    NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+    NSWindow *window = view.window;
+    const struct { NSNotificationName name; SEL action; id object; } watched[] = {
+        { NSWindowDidBecomeKeyNotification, @selector(update), window },
+        { NSWindowDidResignKeyNotification, @selector(show), window },
+        { NSWindowWillEnterFullScreenNotification, @selector(show), window },
+        { NSWindowDidEnterFullScreenNotification, @selector(update), window },
+        { NSWindowWillExitFullScreenNotification, @selector(show), window },
+        { NSWindowDidExitFullScreenNotification, @selector(update), window },
+        { NSApplicationDidBecomeActiveNotification, @selector(update), nil },
+        { NSApplicationDidResignActiveNotification, @selector(show), nil },
+        { NSMenuDidBeginTrackingNotification, @selector(show), nil },
+        { NSMenuDidEndTrackingNotification, @selector(update), nil },
+    };
+    for (size_t i = 0; i < sizeof watched / sizeof watched[0]; i++)
+        [center addObserver:self selector:watched[i].action name:watched[i].name
+                     object:watched[i].object];
+    [self update];
+    return self;
+}
+
+- (void)dealloc { [self invalidate]; }
+
+- (void)invalidate {
+    [NSNotificationCenter.defaultCenter removeObserver:self];
+    if (_area) [_view removeTrackingArea:_area];
+    _area = nil;
+    [self show];
+}
+
+- (void)mouseEntered:(NSEvent *)event { [self update]; }
+- (void)mouseMoved:(NSEvent *)event { [self update]; }
+- (void)cursorUpdate:(NSEvent *)event { [self update]; }
+- (void)mouseExited:(NSEvent *)event { [self show]; }
+
+/* Whether the pointer is over the picture and nothing covers it there. */
+- (BOOL)pointerOverGame {
+    NSView *view = _view;
+    NSWindow *window = view.window;
+    if (!_area || !window || !NSApp.isActive || !window.isKeyWindow || window.isMiniaturized)
+        return NO;
+    NSPoint point = NSEvent.mouseLocation;    /* screen coordinates */
+    NSPoint local = [view convertPoint:[window convertPointFromScreen:point] fromView:nil];
+    if (!NSPointInRect(local, view.visibleRect)) return NO;
+    /* The full-screen title bar, the Dock, a panel, another app's window. */
+    if ([NSWindow windowNumberAtPoint:point belowWindowWithWindowNumber:0] != window.windowNumber)
+        return NO;
+    /* In full screen and in tiles the menu bar drops down over the picture
+     * when the pointer reaches the top edge of the screen. */
+    NSScreen *screen = window.screen;
+    if (screen) {
+        CGFloat menuBar = NSStatusBar.systemStatusBar.thickness;
+        if (@available(macOS 12.0, *)) menuBar = MAX(menuBar, screen.safeAreaInsets.top);
+        if (point.y >= NSMaxY(screen.frame) - menuBar) return NO;
+    }
+    return YES;
+}
+
+- (void)update {
+    if ([self pointerOverGame]) {
+        if (!_hidden) [NSCursor hide];
+        _hidden = YES;
+    } else {
+        [self show];
+    }
+}
+
+- (void)show {
+    if (_hidden) [NSCursor unhide];
+    _hidden = NO;
+}
+
+@end
+
 /* --- surface ------------------------------------------------------------ */
 @implementation GameSurfaceView {
     MacNativeWindow _record;
+    GamePointerHider *_pointerHider;
 }
 
 - (instancetype)initWithFrame:(NSRect)frame {
@@ -51,9 +160,16 @@
     [self layoutSurface];
 }
 
+- (void)viewWillMoveToWindow:(NSWindow *)window {
+    [super viewWillMoveToWindow:window];
+    [_pointerHider invalidate];
+    _pointerHider = nil;
+}
+
 - (void)viewDidMoveToWindow {
     [super viewDidMoveToWindow];
     [self layoutSurface];
+    if (self.window) _pointerHider = [[GamePointerHider alloc] initWithView:self];
 }
 
 - (void)viewDidChangeBackingProperties {

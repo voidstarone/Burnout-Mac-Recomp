@@ -4,7 +4,9 @@
  *
  *   GameSurfaceView      CAMetalLayer at the screen's pixel density, fitted to
  *                        the game's aspect ratio with black bars around it;
- *                        owns the native window record DXVK reads.
+ *                        owns the native window record DXVK reads; hides the
+ *                        mouse pointer while it is over the picture of the
+ *                        focused window.
  *   GameWindowController resizable window that keeps the game's aspect ratio,
  *                        native macOS full screen (green button, View menu,
  *                        Control-Command-F), remembered frame and mode; or a
