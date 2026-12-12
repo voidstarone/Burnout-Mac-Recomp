@@ -1,5 +1,5 @@
 /*
- * The launcher window shown before the game starts: three tabs over
+ * The launcher window shown before the game starts: four tabs over
  * LauncherSettings.
  *
  *   Game      the game inside the app (a drop box moves it there), online
@@ -9,6 +9,8 @@
  *                 players' online names (kept for next time), new logins
  *   Graphics      for one game, or for the split-screen copies; each player
  *                 count keeps its own (eight copies need far less than one)
+ *   Tweaks        changes to the game's behaviour: never muffle the music,
+ *                 traffic amount as a percentage of the game's
  *
  * Every change is stored at once. Play starts one game, Play Split Screen
  * the group; each checks the settings first.

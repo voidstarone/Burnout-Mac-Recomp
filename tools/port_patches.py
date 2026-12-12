@@ -50,6 +50,26 @@ the original behaviour stays available. The game files are not modified.
                       unless PORT_TIPS_OFF=1 (--tips-off). Same patch site as
                       music-off.
 
+  clear-music         The music is never muffled. Each music voice (vtable
+                      0x00AA1CD0, voice spec MusicFiltVoiceSpec) has a
+                      low-pass filter whose cutoff 0x0072D800 hands to the
+                      mixer from voice+0x54 (at least 300 Hz). The music
+                      update 0x0072EAD0 sets it to 96000 Hz (open), or in
+                      play to min(mixer value 8, owner+0x60), which muffles
+                      the music behind some cars. With the patch the cutoff
+                      stays 96000 Hz. Off unless PORT_MUSIC_CLEAR=1
+                      (--clear-music).
+
+  traffic-density     More or less traffic. 0x0074A6E0 (ecx = traffic
+                      system, eax = obj) turns the frame's density
+                      (obj+0x13AB4, from 0x00511BF0) into the spawner's
+                      (+0x70D94, +0x70DA4), capped at 0.7 - 0.4 * (N - 9) / 63
+                      for N traffic models (+0x3EA10) unless +0x70D67 is set.
+                      With the patch runtime/port_traffic.c does the same and
+                      multiplies the result by PORT_TRAFFIC_PERCENT / 100
+                      (0..300, --traffic). Cars come from a 400-slot pool
+                      that is checked for empty. Off at 100 (default).
+
   no-lag-kick         The session host does not kick players for a poor
                       connection (kick reason 4, 0x00800F40 called from
                       0x00655FEF). Runtime switch: PORT_LAG_KICK=1 restores it.
@@ -159,6 +179,20 @@ PATCHES = [
      '    { extern int port_music_off, port_tips_off;   /* port patch music-off, tips-off (tools/port_patches.py) */\n'
      '      if (port_music_off) MEM32(g_edi + 0x7360u) = 0u;\n'
      '      if (port_tips_off) MEM8(g_edi + 0x7371u) = 0u; }\n'),
+    # clear-music: 0x0072D800 (ecx = music voice; vtable 0x00AA1CD0 slot 7)
+    # sends the voice's values to its MusicFiltVoiceSpec voice; +0x54 is the
+    # low-pass cutoff in Hz. The music update 0x0072EAD0 writes 96000 for
+    # "no filter" and, when [[owner+0x28]+0x4CA4]+0x14B80 is 1, the lower of
+    # mixer value 8 (0x00986ED0) and owner+0x60 for the two music streams.
+    ('clear-music', 0x0072D800,
+     '    { extern int port_music_clear;   /* port patch clear-music (tools/port_patches.py) */\n'
+     '      if (port_music_clear) MEM32(g_ecx + 0x54u) = 0x47BB8000u; }   /* 96000.0f */\n'),
+    # traffic-density: runtime/port_traffic.h. 0x0074A6E0 (only caller
+    # 0x00742DD5; ecx = traffic system, eax = obj; plain ret, result in
+    # memory only) is replaced when PORT_TRAFFIC_PERCENT is not 100.
+    ('traffic-density', 0x0074A6E0,
+     '    { extern int port_traffic_replaces_density(void); extern void port_traffic_set_density(uint32_t traffic, uint32_t source);   /* port patch traffic-density (tools/port_patches.py) */\n'
+     '      if (port_traffic_replaces_density()) { port_traffic_set_density(g_ecx, g_eax); g_next = MEM32(g_esp); g_esp += 4; return; } }\n'),
     # no-link-timeout: the connection update (0x0085C2xx..0x0085C46F) drops a
     # connected player through 0x0085B680 (cdecl; esi = connection) at
     # 0x0085C443 when the game link (connection +0xA8) is down (link +0x81 = 0)

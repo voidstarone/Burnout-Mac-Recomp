@@ -9,6 +9,8 @@ NSString *const LauncherPublicServer = @"burnout.ratbum.com";
 static NSString *const kServerKey = @"LauncherServer";
 static NSString *const kCustomServerKey = @"LauncherCustomServer";
 static NSString *const kSkipIntroKey = @"LauncherSkipIntro";
+static NSString *const kClearMusicKey = @"LauncherClearMusic";
+static NSString *const kTrafficPercentKey = @"LauncherTrafficPercent";
 static NSString *const kWindowModeKey = @"LauncherWindowMode";
 static NSString *const kPadSlotKey = @"LauncherPad";
 static NSString *const kSplitPlayersKey = @"LauncherSplitPlayers";
@@ -44,7 +46,8 @@ BOOL LauncherIsValidPlayerName(NSString *name) {
     if ((self = [super init])) {
         _defaults = defaults;
         [_defaults registerDefaults:@{
-            kServerKey: @(LauncherServerPublic), kCustomServerKey: @"", kSkipIntroKey: @NO,
+            kServerKey: @(LauncherServerPublic), kCustomServerKey: @"", kSkipIntroKey: @NO, kClearMusicKey: @NO,
+            kTrafficPercentKey: @(LAUNCHER_DEFAULT_TRAFFIC_PERCENT),
             kWindowModeKey: @(LauncherWindowModeLastUsed), kPadSlotKey: @1, kSplitPlayersKey: @2, kLastPlayedSplitKey: @NO,
             kShowAtStartKey: @YES,
         }];
@@ -66,6 +69,17 @@ BOOL LauncherIsValidPlayerName(NSString *name) {
 
 - (BOOL)skipIntro { return [_defaults boolForKey:kSkipIntroKey]; }
 - (void)setSkipIntro:(BOOL)skip { [_defaults setBool:skip forKey:kSkipIntroKey]; }
+
+- (BOOL)clearMusic { return [_defaults boolForKey:kClearMusicKey]; }
+- (void)setClearMusic:(BOOL)clear { [_defaults setBool:clear forKey:kClearMusicKey]; }
+
+- (NSInteger)trafficPercent {
+    NSInteger value = [_defaults integerForKey:kTrafficPercentKey];
+    return MIN(MAX(value, 0), LAUNCHER_MAX_TRAFFIC_PERCENT);
+}
+- (void)setTrafficPercent:(NSInteger)percent {
+    [_defaults setInteger:MIN(MAX(percent, 0), LAUNCHER_MAX_TRAFFIC_PERCENT) forKey:kTrafficPercentKey];
+}
 
 - (LauncherWindowMode)windowMode {
     NSInteger value = [_defaults integerForKey:kWindowModeKey];

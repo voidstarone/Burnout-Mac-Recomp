@@ -129,6 +129,8 @@ last time, then a folder picker.
 | `--tile <i>/<n>` | borderless window on part <i> of the screen split <n> ways (n up to 8); see [Split screen](#split-screen) |
 | `--mute` | play no sound |
 | `--music-off`, `--tips-off` | start with the music volume at 0 / the Tips option off (the extra split-screen copies) |
+| `--clear-music` | never muffle the music (the game filters it behind some cars, such as the Krieger Pioneer); the launcher's "Never muffle the music" |
+| `--traffic <0-300>` | traffic as a percentage of the game's (default 100, the game's own); above 100 goes past the game's limit for many car models; the launcher's Traffic slider |
 
 The first start is slow: the JIT translates the game's code and every shader is compiled once. Both
 are cached in the user folder, so later starts are fast. When the app is not started from a

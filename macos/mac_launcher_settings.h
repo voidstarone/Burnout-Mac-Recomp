@@ -14,6 +14,11 @@ NS_ASSUME_NONNULL_BEGIN
 /* Most players on one Mac (GAME_TILE_MAX, server CompanionSlot::LAST). */
 #define LAUNCHER_MAX_PLAYERS 8
 
+/* Traffic as a percentage of the game's (--traffic; PORT_TRAFFIC_MAX_PERCENT
+ * in runtime/port_traffic.h). 100 leaves the game's traffic alone. */
+#define LAUNCHER_DEFAULT_TRAFFIC_PERCENT 100
+#define LAUNCHER_MAX_TRAFFIC_PERCENT 300
+
 /* The project's public online server. */
 extern NSString *const LauncherPublicServer;
 
@@ -49,6 +54,10 @@ BOOL LauncherIsValidPlayerName(NSString *name);
 @property(nonatomic) LauncherServer server;
 @property(nonatomic, copy) NSString *customServer;
 @property(nonatomic) BOOL skipIntro;
+/* Never muffle the music (--clear-music). */
+@property(nonatomic) BOOL clearMusic;
+/* Traffic: 0..LAUNCHER_MAX_TRAFFIC_PERCENT percent of the game's. */
+@property(nonatomic) NSInteger trafficPercent;
 @property(nonatomic) LauncherWindowMode windowMode;
 /* Controller for single-player games: 1..8, 0 = none. */
 @property(nonatomic) NSUInteger padSlot;

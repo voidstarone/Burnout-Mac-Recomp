@@ -43,6 +43,16 @@ static NSSlider *percent_slider(id target, SEL action) {
     return slider;
 }
 
+/* Traffic in steps of 10 percent, from none to LAUNCHER_MAX_TRAFFIC_PERCENT. */
+static NSSlider *traffic_slider(id target, SEL action) {
+    NSSlider *slider = [NSSlider sliderWithValue:LAUNCHER_DEFAULT_TRAFFIC_PERCENT minValue:0
+                                        maxValue:LAUNCHER_MAX_TRAFFIC_PERCENT target:target action:action];
+    slider.numberOfTickMarks = LAUNCHER_MAX_TRAFFIC_PERCENT / 10 + 1;
+    slider.allowsTickMarkValuesOnly = YES;
+    [slider.widthAnchor constraintGreaterThanOrEqualToConstant:260].active = YES;
+    return slider;
+}
+
 /* A tab page: rows of label and control, top aligned with a margin. */
 static NSView *page(NSArray<NSArray<NSView *> *> *rows) {
     NSGridView *grid = [NSGridView gridViewWithViews:rows];
@@ -92,6 +102,11 @@ static NSView *page(NSArray<NSArray<NSView *> *> *rows) {
     NSMutableArray<NSTextField *> *_nameFields;   /* players 2..LAUNCHER_MAX_PLAYERS */
     NSButton *_newLoginsBox;
 
+    /* Tweaks */
+    NSButton *_clearMusicBox;
+    NSSlider *_trafficSlider;
+    NSTextField *_trafficValue;
+
     /* Graphics */
     NSPopUpButton *_graphicsForPopup;   /* one game / split screen */
     NSPopUpButton *_resolutionPopup;
@@ -132,7 +147,7 @@ static NSView *page(NSArray<NSArray<NSView *> *> *rows) {
 - (void)buildContent {
     NSTabView *tabs = [[NSTabView alloc] initWithFrame:NSZeroRect];
     for (NSArray *tab in @[ @[ @"Game", [self gamePage] ], @[ @"Split Screen", [self playersPage] ],
-                            @[ @"Graphics", [self graphicsPage] ] ]) {
+                            @[ @"Graphics", [self graphicsPage] ], @[ @"Tweaks", [self tweaksPage] ] ]) {
         NSTabViewItem *item = [[NSTabViewItem alloc] initWithIdentifier:tab[0]];
         item.label = tab[0];
         item.view = tab[1];
@@ -241,6 +256,23 @@ static NSView *page(NSArray<NSArray<NSView *> *> *rows) {
     return page(rows);
 }
 
+- (NSView *)tweaksPage {
+    _clearMusicBox = checkbox(@"Never muffle the music", self, @selector(tweaksChanged:));
+    _trafficSlider = traffic_slider(self, @selector(tweaksChanged:));
+    _trafficValue = [NSTextField labelWithString:@""];
+    _trafficValue.font = [NSFont monospacedDigitSystemFontOfSize:NSFont.systemFontSize weight:NSFontWeightRegular];
+    [_trafficValue.widthAnchor constraintGreaterThanOrEqualToConstant:40].active = YES;
+    NSStackView *traffic = [NSStackView stackViewWithViews:@[ _trafficSlider, _trafficValue ]];
+    return page(@[
+        @[ label(@"Sound:"), _clearMusicBox ],
+        @[ NSGridCell.emptyContentView, note(@"The game muffles the music behind some cars, such as the Krieger Pioneer.") ],
+        @[ label(@"Traffic:"), traffic ],
+        @[ NSGridCell.emptyContentView, note(@"100% is the game's own traffic, which follows the time of day. 0% empties "
+                                              @"the roads; above 100% goes past the game's own limit. Applies to every "
+                                              @"player in split screen.") ],
+    ]);
+}
+
 - (NSView *)graphicsPage {
     _graphicsForPopup = popup(@[ @"Play (one game)", @"Play Split Screen" ], self, @selector(graphicsTargetChanged:));
     _resolutionPopup = popup(@[], self, @selector(graphicsChanged:));
@@ -282,6 +314,9 @@ static NSView *page(NSArray<NSArray<NSView *> *> *rows) {
     [_serverPopup selectItemAtIndex:_settings.server];
     _customServerField.stringValue = _settings.customServer;
     _skipIntroBox.state = _settings.skipIntro ? NSControlStateValueOn : NSControlStateValueOff;
+    _clearMusicBox.state = _settings.clearMusic ? NSControlStateValueOn : NSControlStateValueOff;
+    _trafficSlider.integerValue = _settings.trafficPercent;
+    [self updateTrafficValue];
     [_windowPopup selectItemAtIndex:_settings.windowMode];
     [_padPopup selectItemAtIndex:_settings.padSlot ? (NSInteger)_settings.padSlot - 1 : LAUNCHER_MAX_PLAYERS];
     _showAtStartBox.state = _settings.showAtStart ? NSControlStateValueOn : NSControlStateValueOff;
@@ -434,6 +469,16 @@ static NSView *page(NSArray<NSArray<NSView *> *> *rows) {
 - (void)playersChanged:(id)sender {
     _settings.splitPlayerCount = (NSUInteger)_playersPopup.indexOfSelectedItem + 2;
     [self updatePlayerControls];
+}
+
+- (void)tweaksChanged:(id)sender {
+    _settings.clearMusic = _clearMusicBox.state == NSControlStateValueOn;
+    _settings.trafficPercent = _trafficSlider.integerValue;
+    [self updateTrafficValue];
+}
+
+- (void)updateTrafficValue {
+    _trafficValue.stringValue = [NSString stringWithFormat:@"%ld%%", (long)_trafficSlider.integerValue];
 }
 
 - (void)graphicsChanged:(id)sender {

@@ -66,6 +66,7 @@
 #include "port_short_video.h"
 #include "port_webcam.h"
 #include "port_dlc.h"
+#include "port_traffic.h"
 #include "guest_file_api.h"
 #include "guest_peb.h"
 #include "guest_process_heap.h"
@@ -1260,6 +1261,7 @@ static void static_wbem_thunk(void);
 static void static_webcam_thunk(void);
 extern int port_skip_online_login, port_skip_online_args, port_skip_online_keep;
 extern int port_skip_online_error, port_auto_confirm_frames, port_no_lag_kick, port_no_link_timeout, port_music_off, port_tips_off;
+extern int port_music_clear;
 extern int port_realtime_ticks_enabled;         /* runtime/port_realtime.c */
 int port_link_timeout_keeps(void);              /* no-link-timeout: logs a drop, 1 = keep */
 uint32_t port_realtime_ticks(int hz);
@@ -1278,6 +1280,8 @@ static const uint32_t g_ub_override_vas[] = {
     0x00800F40u, /* no-lag-kick */
     0x0085B680u, /* no-link-timeout (when called from 0x0085C443) */
     0x0062ADF0u, /* music-off, tips-off */
+    0x0072D800u, /* clear-music */
+    0x0074A6E0u, /* traffic-density (runtime/port_traffic.h) */
     0x0051B180u, /* realtime-ticks */
     PWC_OPEN_VA, /* webcam: open the platform camera (runtime/port_webcam.h) */
     PWC_GET_FRAME_VA, /* webcam: copy the newest camera frame */
@@ -1474,6 +1478,16 @@ int ub_jit_try_host(uint32_t va, uint32_t expected_ret, uint32_t *next_va, int *
         if (port_music_off) MEM32(g_edi + 0x7360u) = 0u;
         if (port_tips_off) MEM8(g_edi + 0x7371u) = 0u;
         return 0;                           /* run the original check of the profile */
+    }
+    if (va == 0x0072D800u && port_music_clear) {   /* clear-music: ecx = a music voice */
+        MEM32(g_ecx + 0x54u) = 0x47BB8000u;  /* low-pass cutoff 96000.0f, the game's "no filter" value */
+        return 0;                           /* run the original: it hands the voice's values to the mixer */
+    }
+    if (va == 0x0074A6E0u && port_traffic_replaces_density()) {   /* traffic-density: ecx = traffic system, eax = source */
+        port_traffic_set_density(g_ecx, g_eax);
+        *next_va = MEM32(g_esp);
+        g_esp += 4u;                        /* plain ret; the result is only in memory */
+        return 1;
     }
     if (va == 0x0085B680u && MEM32(g_esp) == 0x0085C448u && port_link_timeout_keeps()) {   /* no-link-timeout */
         *next_va = MEM32(g_esp);
@@ -2222,6 +2236,9 @@ int port_no_lag_kick = 1;
 /* Port patch music-off: the music volume read from the profile is 0
  * (PORT_MUSIC_OFF=1, --music-off; extra split-screen players). */
 int port_music_off = 0;
+/* Port patch clear-music: the music's low-pass filter stays open
+ * (PORT_MUSIC_CLEAR=1, --clear-music). */
+int port_music_clear = 0;
 /* Port patch tips-off: the "Tips" option read from the profile is off
  * (PORT_TIPS_OFF=1, --tips-off; extra split-screen players). */
 int port_tips_off = 0;
@@ -2917,6 +2934,7 @@ static int setup_process(const char *game_root, const char *user_root,
     STEP("bridge_contexts", sb_initialize_contexts(user_root));
     { extern void port_prof_init(void); port_prof_init(); }   /* PORT_PROF=<start>:<seconds> */
     port_dlc_configure();   /* tools/port_patches.py own-dlc-car-packs: PORT_DLC_CARS=licence|always|0 */
+    port_traffic_configure();   /* tools/port_patches.py traffic-density: PORT_TRAFFIC_PERCENT=0..300 */
     {   /* tools/port_patches.py skip-online-login: no EA login prompt at start-up
          * (EA's servers are gone); PORT_ONLINE_LOGIN=1 or PORT_ONLINE_SERVER shows it again. */
         extern int port_skip_online_login;
@@ -2942,6 +2960,11 @@ static int setup_process(const char *game_root, const char *user_root,
     {   /* tools/port_patches.py music-off: PORT_MUSIC_OFF=1 starts with the music volume at 0. */
         const char *music = getenv("PORT_MUSIC_OFF");
         port_music_off = music && music[0] == '1';
+    }
+    {   /* tools/port_patches.py clear-music: PORT_MUSIC_CLEAR=1 keeps the music's low-pass filter open. */
+        const char *clear = getenv("PORT_MUSIC_CLEAR");
+        port_music_clear = clear && clear[0] == '1';
+        if (port_music_clear) fprintf(stderr, "PORT_NOTE clear-music: the music is never muffled\n");
     }
     {   /* tools/port_patches.py tips-off: PORT_TIPS_OFF=1 starts with the Tips option off. */
         const char *tips = getenv("PORT_TIPS_OFF");
