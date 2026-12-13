@@ -1,0 +1,89 @@
+{
+  "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
+  "format": 1,
+  "name": "Burnout Paradise (macOS port)",
+  "repo": "voidstarone/Burnout-Mac-Recomp",
+  "inputs": [
+    {
+      "id": "game",
+      "label": "Your Steam install folder of Burnout Paradise: The Ultimate Box, with BurnoutParadise.exe 1.1.0.0.",
+      "help": "Only the Steam build works. It's used where it is: never moved or changed.",
+      "formats": [
+        {
+          "type": "folder"
+        }
+      ],
+      "check": {
+        "file": "BurnoutParadise.exe"
+      }
+    },
+    {
+      "id": "nls",
+      "label": "c_1252.nls from a Wine install, with sortdefault.nls beside it",
+      "help": "Not needed when CrossOver, Wine Stable/Devel/Staging or a Homebrew Wine is installed: they're found by themselves.",
+      "role": "other",
+      "optional": true,
+      "formats": [
+        {
+          "type": "file",
+          "extensions": [
+            "nls"
+          ]
+        }
+      ]
+    }
+  ],
+  "start": {
+    "program": [
+      "BurnoutPR.app"
+    ],
+    "env": {
+      "PORT_GAME_FOLDER": "{input:game}",
+      "PORT_NLS": "{input:nls}"
+    }
+  },
+  "saves": [
+    "{data}/AppData/Local/Criterion Games/Burnout Paradise/Save",
+    "{data}/AppData/Local/Criterion Games/Burnout Paradise/config.ini",
+    "{data}/AppData/Local/Criterion Games/Burnout Paradise/controls.ini"
+  ],
+  "folders": {
+    "logs": [
+      {
+        "path": "{data}"
+      }
+    ],
+    "data": [
+      {
+        "path": "{data}"
+      }
+    ],
+    "saves": [
+      {
+        "path": "{data}/AppData/Local/Criterion Games/Burnout Paradise/Save"
+      }
+    ]
+  },
+  "actions": [
+    {
+      "id": "saves",
+      "label": "Open Saves Folder",
+      "help": "Your profile and the game's own settings.",
+      "open": "saves"
+    },
+    {
+      "id": "dxvk_cache",
+      "label": "Clear Graphics Cache",
+      "help": "Shaders built on earlier runs. Clearing only helps if the picture looks wrong after an update; the next start is slower.",
+      "clear": "data/dxvk_cache"
+    }
+  ],
+  "exit_codes": {
+    "2": "The game didn't find its folder. Pick your game folder again on the game's page."
+  },
+  "system": {
+    "macos": {
+      "version": "13"
+    }
+  }
+}
