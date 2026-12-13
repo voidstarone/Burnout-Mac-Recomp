@@ -280,10 +280,10 @@ pub struct BuddyTarget {
 /// 0x00668C10; URL chosen by 0x00802CD0, used as a printf format, so it must
 /// hold no `%`). Without it the game falls back to a dead EA address.
 /// `NEWS_DATE` (a number, 0x0085F160) marks the news as new while it is at
-/// least the `LAST` of the `pers` reply (0x008030E0); `LAST` is not sent, so
-/// it counts as 1. Other keys read here (ETOKEN_URL, GPS_REGIONS, CHAL_SKEY,
-/// ROAD_RULES_SKEY, ROAD_RULES_RESET_DATE, TELE_DISABLE, FEVER_CARRIERS,
-/// TOS_URL, LIVE_NEWS_URL, LIVE_NEWS2_URL) have defaults and are not sent.
+/// least the `LAST` of the `pers` reply (0x008030E0, see [`PersReply`]).
+/// Other keys read here (ETOKEN_URL, GPS_REGIONS, CHAL_SKEY, ROAD_RULES_SKEY,
+/// ROAD_RULES_RESET_DATE, TELE_DISABLE, FEVER_CARRIERS, TOS_URL,
+/// LIVE_NEWS_URL, LIVE_NEWS2_URL) have defaults and are not sent.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NewsItemReply<'a> {
     pub item: u8,
@@ -628,9 +628,19 @@ impl PersRequest {
 /// Reply to `pers`. The game (0x0087D84A) keeps `PERS` (up to 20
 /// characters), `LKEY` (up to 64) and optionally `IDLE`, which is left out so
 /// the game keeps its own idle timeout.
+///
+/// The whole body stays in the online store (+0x350), where the game later
+/// reads `LAST` (a number, 0x0085F160; absent or 0 reads as 1):
+/// - `LAST == 1` means "first sign-in" (0x007FF7E0, byte +0x414 of UI message
+///   0x31); the front end (0x005EBC10) then opens the EA account introduction
+///   (0x005EACB0, `ONLINE_LOGIN_NUCLEUS_NEW_ACCOUNT_INTRO`/`..._EXISTING_...`),
+///   the "Welcome" popup. Without `LAST` it opened after every sign-in.
+/// - the news counts as new while `NEWS_DATE >= LAST` (0x008030E0, byte +0x415).
 #[derive(Clone, PartialEq, Eq)]
 pub struct PersReply {
     pub persona: String,
+    /// `LAST`, Unix seconds; raised to [`Self::NOT_FIRST_SIGN_IN`] if lower.
+    pub last_sign_in: u64,
     /// Random key for this connection's login (rule 7); never reused.
     pub lobby_key: [u8; 16],
     /// This connection's relay ticket (`crate::relay`), as `RELAY`. The game
@@ -645,10 +655,18 @@ impl std::fmt::Debug for PersReply {
 }
 
 impl PersReply {
+    /// The lowest `LAST` the game does not take for a first sign-in.
+    pub const NOT_FIRST_SIGN_IN: u64 = 2;
+
     pub fn to_packet(&self) -> Packet {
         let key: String = self.lobby_key.iter().map(|b| format!("{b:02x}")).collect();
         let ticket: String = self.relay_ticket.iter().map(|b| format!("{b:02x}")).collect();
-        let fields = Fields::new().with("PERS", self.persona.as_str()).with("LKEY", key).with("RELAY", ticket);
+        let last = self.last_sign_in.max(Self::NOT_FIRST_SIGN_IN);
+        let fields = Fields::new()
+            .with("PERS", self.persona.as_str())
+            .with("LKEY", key)
+            .with("RELAY", ticket)
+            .with("LAST", last.to_string());
         Packet::new(PERS, Tag::ZERO, fields.encode())
     }
 }
@@ -1234,11 +1252,19 @@ SKU=PC\nSLUS=07604772/US\nSDKVERS=6.4.0.0\nBUILDDATE=\"Feb  2 2009\"\n\0";
         let body = b"PERS=rat\nLOGD=\"LD%3d1,7,2,23%0a\"\nMAC=$575ab1add0ee\nCDEV=\n\0";
         let request = PersRequest::parse(&Packet::new(PERS, Tag::ZERO, body.to_vec()), &FieldLimits::default()).unwrap();
         assert_eq!(request.persona, b"rat");
-        let reply = PersReply { persona: "rat".into(), lobby_key: [0xab; 16], relay_ticket: [0x01; 16] }.to_packet();
+        let reply = |last_sign_in| {
+            PersReply { persona: "rat".into(), last_sign_in, lobby_key: [0xab; 16], relay_ticket: [0x01; 16] }
+                .to_packet()
+        };
         assert_eq!(
-            reply.body,
-            b"PERS=rat\nLKEY=abababababababababababababababab\nRELAY=01010101010101010101010101010101\n\0"
+            reply(1_800_000_000).body,
+            b"PERS=rat\nLKEY=abababababababababababababababab\nRELAY=01010101010101010101010101010101\n\
+              LAST=1800000000\n\0"
         );
+        // 0 and 1 would read as a first sign-in.
+        for first in [0, 1] {
+            assert!(String::from_utf8(reply(first).body).unwrap().contains("\nLAST=2\n"));
+        }
     }
 
     #[test]

@@ -278,10 +278,8 @@ The game signs in with a saved token instead of name and password:
 - Server: `server/src/login_tokens.rs`, file `server/login-tokens.txt`
   (hashes only, `--login-tokens`). Single use, 30 days, 4 per account
   (security rule 7).
-- Open: the user still sees a "Welcome to Paradise" popup after the
-  automatic sign-in. In that run `gsea` (then unknown) closed the
-  connection and the game signed in a second time; check whether the popup
-  remains now that `gdel`/`gsea` are answered.
+- The "Welcome" popup after every sign-in was not the reconnect: see
+  "First sign-in popup" below.
 
 Debug aid: `PORT_WATCH_AUTOLOGIN=1` prints the login screen's state, remember
 flag and the saved token's length (never its text).
@@ -390,14 +388,29 @@ URL is used as a printf format (picker 0x00802CD0), so no `%`; without it the
 game falls back to a dead EA terms-of-service URL. The page parser
 (0x006674F0) wants `%}` before the text and stops at `%{`; it skips a UTF-8
 BOM and leading newlines and passes the rest as the UI event `NEWS_TEXT`.
-`NEWS_DATE` >= `LAST` (from `pers`, default 1) marks the news as new.
+`NEWS_DATE` >= `LAST` (from `pers`) marks the news as new.
 
 The server sends `NEWS_URL=http://<public address>:17552/news` and
 `NEWS_DATE=<server start, Unix seconds>`; the QoS HTTP service answers
 `GET /news` with `%}communism will win%{` (`--news TEXT` to change it,
 `server/src/news.rs`). Through the TLS tunnel the runtime carries port 17552
-like the QoS requests. The "Welcome to Paradise" popup after sign-in is
-probably this news screen (text in LANGUAGE/0001.BUNDLE), not confirmed.
+like the QoS requests.
+
+## First sign-in popup (2026-12-13, fixed server-side, not yet seen in the game)
+
+The popup after every sign-in was the EA account introduction, not the news.
+The game keeps the `pers` reply in its online store (+0x350) and reads `LAST`
+from it (0x0085F160: a number; absent or 0 reads as 1). 0x007FF7E0 returns
+`LAST == 1` ("first sign-in"); the online flow puts it in byte +0x414 of UI
+message 0x31 (0x00666C64, 0x006691AA) next to the news-is-new byte +0x415
+(0x008030E0). The front end's handler (0x005D4090 -> 0x005EBC10) opens
+0x005EACB0 (`ONLINE_LOGIN_NUCLEUS_NEW_ACCOUNT_INTRO` /
+`ONLINE_LOGIN_NUCLEUS_EXISTING_ACCOUNT_INTRO`) when +0x414 is set. The server
+sent no `LAST`, so every sign-in was a first one.
+
+The `pers` reply now carries `LAST` (never below 2): the news date (server
+start) when there is news, else the sign-in time, so the news still counts as
+new as before. Previous sign-ins are not stored.
 
 ## Website and "friend started playing" notifications (2026-12-13, built, not deployed)
 

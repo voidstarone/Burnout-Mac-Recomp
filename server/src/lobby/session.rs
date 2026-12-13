@@ -153,7 +153,15 @@ impl<E: Entropy> LobbySession<E> {
         self.relay_ticket = Some(Ticket(relay_ticket));
         // Signed in: friends may be notified (sign_off in Drop pairs with it).
         self.services.friends.sign_on(account.id);
-        Ok(vec![PersReply { persona, lobby_key, relay_ticket }.to_packet(), who.to_packet()])
+        let last_sign_in = self.last_sign_in();
+        Ok(vec![PersReply { persona, last_sign_in, lobby_key, relay_ticket }.to_packet(), who.to_packet()])
+    }
+
+    /// `LAST` for the `pers` reply. Previous sign-ins are not stored; any
+    /// value but 1 keeps the game's first-sign-in popup away. The news's own
+    /// date keeps the news new (`NEWS_DATE >= LAST`), as it was without `LAST`.
+    fn last_sign_in(&self) -> u64 {
+        self.services.news.as_ref().map_or_else(|| self.services.wall_clock.unix_seconds(), NewsLink::date)
     }
 
     fn log_in(&mut self, packet: &Packet) -> Result<Vec<Packet>, Rejection> {
@@ -703,6 +711,8 @@ mod tests {
         let pers = |name: &str| Packet::new(PERS, Tag::ZERO, format!("PERS={name}\nMAC=$00\nCDEV=\n\0").into_bytes());
         let reply = session.respond(&pers("racer")).unwrap();
         assert!(reply[0].body.starts_with(b"PERS=Racer\nLKEY="));
+        let body = String::from_utf8(reply[0].body.clone()).unwrap();
+        assert!(body.ends_with("\nLAST=1800000000\n\0"), "not a first sign-in, news still new: {body}");
         assert_eq!(reply[1], WhoPush { user_id: 1, persona: "Racer".into(), game: None }.to_packet(), "own +who after pers");
         let usld = Packet::new(USLD, Tag::ZERO, vec![0]);
         assert_eq!(session.respond(&usld).unwrap()[0].body, [0]);
