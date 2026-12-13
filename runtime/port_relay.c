@@ -1,5 +1,6 @@
 /* Game-traffic relay, client side. See port_relay.h and server/src/relay.rs. */
 #include "port_relay.h"
+#include "port_autologin.h"
 #include "port_online.h"
 
 #include <arpa/inet.h>
@@ -237,6 +238,7 @@ ssize_t port_relay_recvmsg(int fd, struct msghdr *msg, int flags) {
             for (size_t i = 0; i < (size_t)msg->msg_iovlen && left; i++) {
                 size_t part = msg->msg_iov[i].iov_len < left ? msg->msg_iov[i].iov_len : left;
                 port_relay_observe_stream(fd, msg->msg_iov[i].iov_base, part);
+                port_autologin_observe_received(fd, msg->msg_iov[i].iov_base, part);
                 left -= part;
             }
         }

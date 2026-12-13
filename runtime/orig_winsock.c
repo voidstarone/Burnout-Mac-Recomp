@@ -24,6 +24,7 @@
 #include "guest_sync_objects.h"
 #include "orig_bridges.h"
 #include "port_online.h"
+#include "port_autologin.h"
 #include "port_relay.h"
 
 #include <arpa/inet.h>
@@ -170,6 +171,7 @@ static int ws_closesocket(const uint32_t *a, uint32_t *r) {
     g_sock[(GA(0) - SOCK_BASE) / 4u].used = 0;
     pthread_mutex_unlock(&g_sock_lock);
     port_relay_note_bind(fd, 0);
+    port_autologin_forget(fd);
     close(fd);
     *r = 0;
     return GM_OK;
@@ -293,6 +295,11 @@ static int ws_send(const uint32_t *a, uint32_t *r) {        /* (s, buf, len, fla
     ssize_t n = send(fd, G(GA(1)), GA(2), flags); int err = errno;
     st_machine_reacquire(held);
     if (n < 0) FAIL(map_errno(err));
+    if (n > 0 && port_relay_enabled()) {
+        int type = 0; socklen_t type_len = sizeof type;
+        if (!getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &type_len) && type == SOCK_STREAM)
+            port_autologin_observe_sent(fd, G(GA(1)), (size_t)n);   /* a refused saved login is cleared */
+    }
     *r = (uint32_t)n;
     return GM_OK;
 }

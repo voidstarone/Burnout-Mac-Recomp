@@ -66,6 +66,7 @@
 #include "port_short_video.h"
 #include "port_webcam.h"
 #include "port_dlc.h"
+#include "port_autologin.h"
 #include "port_traffic.h"
 #include "port_traffic_nearby.h"
 #include "port_traffic_close.h"
@@ -2990,6 +2991,7 @@ static int setup_process(const char *game_root, const char *user_root,
     STEP("setup_locale", setup_locale(nls_path));
     STEP("setup_string_compare", setup_string_compare(nls_path));
     STEP("gpm_create", gpm_create(game_root, user_root, &g_pmap));
+    port_autologin_configure(user_root);
     {   /* Read overlay for added content (converted vehicles): PORT_MOD_ROOT or
          * <game_root>/port-mods when that directory exists. */
         char mods[1024]; struct stat mst;
