@@ -89,6 +89,46 @@ static void autopilot_start(void) {
 }
 
 /* --- keyboard: macOS keyCode -> Win32 VK -------------------------------- */
+/* The virtual key of the key that types `c` on a US keyboard, or 0; with
+ * `shift`, whether that key needs Shift for `c`. Punctuation gets the
+ * VK_OEM_* code Windows assigns for the active layout (Dvorak's ; key is
+ * VK_OEM_1), so callers match it by character, not by key position. */
+static uint32_t vk_for_char_shift(unichar c, BOOL *shift) {
+    *shift = NO;
+    if (c >= 'a' && c <= 'z') return (uint32_t)('A' + (c - 'a'));
+    if (c >= 'A' && c <= 'Z') { *shift = YES; return (uint32_t)c; }
+    if (c >= '0' && c <= '9') return (uint32_t)c;
+    if (c == ' ') return PORT_VK_SPACE;
+    static const char shifted_digits[] = ")!@#$%^&*(";
+    for (int i = 0; i < 10; i++)
+        if (c == (unichar)shifted_digits[i]) { *shift = YES; return (uint32_t)('0' + i); }
+    static const struct { char plain, shifted; uint8_t vk; } oem[] = {
+        { ';', ':', 0xBA },  /* VK_OEM_1 */
+        { '=', '+', 0xBB },  /* VK_OEM_PLUS */
+        { ',', '<', 0xBC },  /* VK_OEM_COMMA */
+        { '-', '_', 0xBD },  /* VK_OEM_MINUS */
+        { '.', '>', 0xBE },  /* VK_OEM_PERIOD */
+        { '/', '?', 0xBF },  /* VK_OEM_2 */
+        { '`', '~', 0xC0 },  /* VK_OEM_3 */
+        { '[', '{', 0xDB },  /* VK_OEM_4 */
+        { '\\', '|', 0xDC }, /* VK_OEM_5 */
+        { ']', '}', 0xDD },  /* VK_OEM_6 */
+        { '\'', '"', 0xDE }, /* VK_OEM_7 */
+    };
+    for (size_t i = 0; i < sizeof oem / sizeof oem[0]; i++) {
+        if (c == (unichar)oem[i].plain) return oem[i].vk;
+        if (c == (unichar)oem[i].shifted) { *shift = YES; return oem[i].vk; }
+    }
+    return 0;
+}
+
+/* The key for `c`, Shift or not: both the plain and the shifted character,
+ * since Shift may change between key down and key up. */
+static uint32_t vk_for_char(unichar c) {
+    BOOL shift;
+    return vk_for_char_shift(c, &shift);
+}
+
 static uint32_t vk_for_event(NSEvent *ev) {
     switch (ev.keyCode) {
         case 36: return PORT_VK_RETURN;
@@ -132,28 +172,8 @@ static uint32_t vk_for_event(NSEvent *ev) {
     NSString *s = [ev charactersByApplyingModifiers:0];
     if (s.length > 0) {
         unichar c = [s characterAtIndex:0];
-        if (c >= 'a' && c <= 'z') return (uint32_t)('A' + (c - 'a'));
-        if (c >= 'A' && c <= 'Z') return (uint32_t)c;
-        if (c >= '0' && c <= '9') return (uint32_t)c;
-        /* Punctuation by the character it types, as Windows assigns VK_OEM_*
-         * codes for the active layout (Dvorak's ; key is VK_OEM_1). Both the
-         * plain and the shifted character, since Shift may change between
-         * key down and key up. */
-        static const struct { char plain, shifted; uint8_t vk; } oem[] = {
-            { ';', ':', 0xBA },  /* VK_OEM_1 */
-            { '=', '+', 0xBB },  /* VK_OEM_PLUS */
-            { ',', '<', 0xBC },  /* VK_OEM_COMMA */
-            { '-', '_', 0xBD },  /* VK_OEM_MINUS */
-            { '.', '>', 0xBE },  /* VK_OEM_PERIOD */
-            { '/', '?', 0xBF },  /* VK_OEM_2 */
-            { '`', '~', 0xC0 },  /* VK_OEM_3 */
-            { '[', '{', 0xDB },  /* VK_OEM_4 */
-            { '\\', '|', 0xDC }, /* VK_OEM_5 */
-            { ']', '}', 0xDD },  /* VK_OEM_6 */
-            { '\'', '"', 0xDE }, /* VK_OEM_7 */
-        };
-        for (size_t i = 0; i < sizeof oem / sizeof oem[0]; i++)
-            if (c == (unichar)oem[i].plain || c == (unichar)oem[i].shifted) return oem[i].vk;
+        if (c == ' ') return 0;   /* the space bar is matched by key code above */
+        return vk_for_char(c);
     }
     return 0;
 }
@@ -167,6 +187,56 @@ static uint32_t typed_char_for_event(NSEvent *ev) {
     unichar c = [s characterAtIndex:0];
     if ((c >= 0x20 && c <= 0x7E) || (c >= 0xA0 && c <= 0xFF)) return c;
     return 0;
+}
+
+/* --- Edit > Paste: the clipboard typed into the game ------------------- */
+/* The game has no clipboard of its own, so pasted text is typed the way a
+ * player types it. The game's text fields read the keyboard by polling
+ * DirectInput's key state once a frame (about 33 ms), with Shift giving
+ * capitals, so each character is pressed like a real key: Shift held first
+ * when the character needs it, the key (with its character, GU_INPUT_TEXT,
+ * for WM_CHAR) held across a few frames, then released with a gap before the
+ * next, so a doubled letter is two presses. A press and release posted
+ * together were missed, and capitals came out small. Only characters the
+ * game's fields can take (printable ASCII) are typed; the text stops at the
+ * first line break, so a pasted line never also presses Enter. Main thread
+ * only. */
+#define PASTE_SHIFT_LEAD 0.05   /* Shift down before the key */
+#define PASTE_HOLD 0.10         /* key held */
+#define PASTE_GAP 0.07          /* all keys up before the next character */
+#define PASTE_MAX 256
+static unsigned g_paste_generation;
+
+static void paste_after(double seconds, dispatch_block_t step) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(seconds * NSEC_PER_SEC)), dispatch_get_main_queue(), step);
+}
+
+static void paste_type(NSString *text, NSUInteger index, unsigned generation) {
+    if (generation != g_paste_generation || index >= text.length) { [text release]; return; }
+    unichar c = [text characterAtIndex:index];
+    BOOL shift;
+    uint32_t vk = vk_for_char_shift(c, &shift);
+    if (!vk) { paste_type(text, index + 1, generation); return; }
+    if (shift) port_post_host_input(PORT_GU_INPUT_KEY_DOWN, 0, 0, PORT_VK_SHIFT);
+    paste_after(shift ? PASTE_SHIFT_LEAD : 0, ^{
+        port_post_host_input(PORT_GU_INPUT_TEXT, vk, 0, c);
+        port_post_host_input(PORT_GU_INPUT_KEY_DOWN, 0, 0, vk);
+        paste_after(PASTE_HOLD, ^{
+            port_post_host_input(PORT_GU_INPUT_KEY_UP, 0, 0, vk);
+            if (shift) port_post_host_input(PORT_GU_INPUT_KEY_UP, 0, 0, PORT_VK_SHIFT);
+            paste_after(PASTE_GAP, ^{ paste_type(text, index + 1, generation); });
+        });
+    });
+}
+
+/* The clipboard's text up to its first line break, or nil. */
+static NSString *paste_text(void) {
+    NSString *text = [[NSPasteboard generalPasteboard] stringForType:NSPasteboardTypeString];
+    if (!text.length) return nil;
+    NSRange line_end = [text rangeOfCharacterFromSet:[NSCharacterSet newlineCharacterSet]];
+    if (line_end.location != NSNotFound) text = [text substringToIndex:line_end.location];
+    if (text.length > PASTE_MAX) text = [text substringToIndex:PASTE_MAX];
+    return text.length ? text : nil;
 }
 
 /* Command shortcuts belong to the menu bar, not to the game. */
@@ -191,6 +261,17 @@ static BOOL is_app_shortcut(NSEvent *ev) {
 - (void)keyUp:(NSEvent *)ev {
     uint32_t vk = vk_for_event(ev);
     if (vk) port_post_host_input(PORT_GU_INPUT_KEY_UP, 0, 0, vk);
+}
+- (void)paste:(id)sender {
+    (void)sender;
+    NSString *text = paste_text();
+    if (!text) return;
+    autopilot_stop();
+    paste_type([text copy], 0, ++g_paste_generation);   /* a new paste replaces one still being typed */
+}
+- (BOOL)validateMenuItem:(NSMenuItem *)item {
+    if (item.action == @selector(paste:)) return paste_text() != nil;
+    return YES;
 }
 /* Shift, Control and Option never arrive as keyDown/keyUp: macOS reports
  * them as a change of the modifier flags. */
@@ -228,7 +309,7 @@ static NSMenu *submenu(NSMenu *bar, NSString *title) {
     return menu;
 }
 
-/* Application, View and Window menus with the standard macOS shortcuts. The
+/* Application, Edit, View and Window menus with the standard macOS shortcuts. The
  * View menu's full-screen item goes to the key window (toggleFullScreen:). */
 static void install_main_menu(NSString *appName) {
     const NSEventModifierFlags cmd = NSEventModifierFlagCommand;
@@ -244,6 +325,15 @@ static void install_main_menu(NSString *appName) {
     [app addItem:menu_item(@"Show All", @selector(unhideAllApplications:), @"", 0)];
     [app addItem:[NSMenuItem separatorItem]];
     [app addItem:menu_item([@"Quit " stringByAppendingString:appName], @selector(terminate:), @"q", cmd)];
+
+    /* Edit: the launcher's text fields handle all four; over the game only
+     * Paste has a target (GameView types the clipboard), so the others are
+     * greyed out there. */
+    NSMenu *edit = submenu(bar, @"Edit");
+    [edit addItem:menu_item(@"Cut", @selector(cut:), @"x", cmd)];
+    [edit addItem:menu_item(@"Copy", @selector(copy:), @"c", cmd)];
+    [edit addItem:menu_item(@"Paste", @selector(paste:), @"v", cmd)];
+    [edit addItem:menu_item(@"Select All", @selector(selectAll:), @"a", cmd)];
 
     NSMenu *view = submenu(bar, @"View");
     [view addItem:menu_item(@"Enter Full Screen", @selector(toggleFullScreen:), @"f",
