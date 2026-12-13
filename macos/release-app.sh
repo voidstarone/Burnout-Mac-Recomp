@@ -2,7 +2,9 @@
 # Release build: BurnoutPR.app without game files, with MoltenVK and the
 # split-screen server inside, zipped for a GitHub release.
 #   ./macos/release-app.sh [--moltenvk DYLIB]
-# Result: out/release/BurnoutPR-macos-arm64.zip (and the app next to it).
+# Result: out/release/BurnoutPR-macos-arm64.zip (and the app next to it):
+# BurnoutPR.app and recomplauncher.json at the top, the layout RecompLauncher
+# installs from.
 # First: ./macos/build-dxvk-macos.sh and ./macos/build-vkd3d-macos.sh.
 #
 # Builds the committed HEAD, not the working tree: a clean worktree in
@@ -70,8 +72,14 @@ done
 LEAKS=$(grep -rl -a -F -e "$HOME" -e "/Users/$(id -un)" "$APP" || true)
 [ -z "$LEAKS" ] || { echo "release check: these files contain $HOME:" >&2; echo "$LEAKS" >&2; exit 1; }
 
-rm -f "$ZIP"
-ditto -c -k --keepParent "$APP" "$ZIP"
+# The zip's top: the app and, beside it, the committed recomplauncher.json.
+STAGE=$REL/stage
+rm -rf "$STAGE" "$ZIP"
+mkdir "$STAGE"
+ditto "$APP" "$STAGE/BurnoutPR.app"
+cp "$SRC/recomplauncher.json" "$STAGE/"
+ditto -c -k "$STAGE" "$ZIP"
+rm -rf "$STAGE"
 cd "$ROOT"
 git worktree remove --force "$SRC"
 echo "BUILT $ZIP"
