@@ -152,6 +152,13 @@ r = subprocess.run([CC, '-O2', '-std=gnu11', *COMMON, '-I', str(ROOT / 'macos'),
 if r.returncode:
     print('FAIL mac_game_mode.c', r.stderr[-1500:]); sys.exit(1)
 
+recomplauncher_obj = OUT / 'obj' / 'mac_recomplauncher.o'
+r = subprocess.run([CC, '-O2', '-std=gnu11', *COMMON, '-I', str(ROOT / 'macos'),
+                    '-c', str(ROOT / 'macos' / 'mac_recomplauncher.c'), '-o', str(recomplauncher_obj)],
+                   capture_output=True, text=True)
+if r.returncode:
+    print('FAIL mac_recomplauncher.c', r.stderr[-1500:]); sys.exit(1)
+
 # The launcher shown before the game (mac_launcher_window.m and its helpers).
 launcher_objs = []
 for name in ['mac_game_config', 'mac_launcher_settings', 'mac_launch', 'mac_game_install', 'mac_game_drop_view', 'mac_launcher_window']:
@@ -164,7 +171,7 @@ for name in ['mac_game_config', 'mac_launcher_settings', 'mac_launch', 'mac_game
     launcher_objs.append(obj)
 
 exe = OUT / 'burnout-mac'
-(OUT / 'link.rsp').write_text('\n'.join(str(o) for o in objs + [host_obj, camera_obj, window_obj, tunnel_obj, gamepad_obj, game_mode_obj, *launcher_objs]))
+(OUT / 'link.rsp').write_text('\n'.join(str(o) for o in objs + [host_obj, camera_obj, window_obj, tunnel_obj, gamepad_obj, game_mode_obj, recomplauncher_obj, *launcher_objs]))
 # -oso_prefix: the debug map names object files relative to the tree, not by
 # this machine's absolute path.
 r = subprocess.run([CXX, '-o', str(exe), f'-Wl,-oso_prefix,{ROOT}', f'@{OUT / "link.rsp"}', str(args.jit_lib.resolve()), *EXTRA_LIBS,

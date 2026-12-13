@@ -14,6 +14,12 @@ NS_ASSUME_NONNULL_BEGIN
 + (NSString *)destination;
 /* The destination when it holds the game, else nil. */
 + (nullable NSString *)installedFolder;
+/* The folder PORT_GAME_FOLDER names when it holds the game (RecompLauncher
+ * passes the player's folder this way, so it is used where it is), else
+ * +installedFolder. */
++ (nullable NSString *)gameFolder;
+/* YES when +gameFolder comes from PORT_GAME_FOLDER. */
++ (BOOL)gameFolderFromEnvironment;
 /* The folder in `folder`, or up to three levels below it, that holds the
  * game's executable (so the install folder or one above it both work);
  * nil if none does. */

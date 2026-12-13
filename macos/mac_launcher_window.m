@@ -2,6 +2,7 @@
  * The launcher window (see mac_launcher_window.h). ARC.
  */
 #import "mac_launcher_window.h"
+#include "mac_recomplauncher.h"
 #import "mac_game_window.h"
 #import "mac_launch.h"
 #import "mac_game_install.h"
@@ -392,12 +393,14 @@ static NSView *page(NSArray<NSArray<NSView *> *> *rows) {
     [self updatePlayerControls];
 }
 
-/* The game is in the app, or the drop box asks for it. */
+/* The game is in the app or was passed in, or the drop box asks for it. */
 - (void)showGameFolder {
-    BOOL installed = GameInstall.installedFolder != nil;
-    _gameStatus.stringValue = installed ? @"in this app" : @"not in this app yet";
+    BOOL passed = GameInstall.gameFolderFromEnvironment;
+    BOOL installed = GameInstall.gameFolder != nil;
+    NSString *passedFrom = mac_recomplauncher_active() ? @"chosen in RecompLauncher" : @"from PORT_GAME_FOLDER";
+    _gameStatus.stringValue = passed ? passedFrom : installed ? @"in this app" : @"not in this app yet";
     _gameStatus.textColor = installed ? NSColor.labelColor : NSColor.systemRedColor;
-    _gameStatus.toolTip = GameInstall.destination;
+    _gameStatus.toolTip = passed ? GameInstall.gameFolder : GameInstall.destination;
     _gameDrop.hidden = installed;
 }
 
@@ -623,7 +626,7 @@ static NSView *page(NSArray<NSArray<NSView *> *> *rows) {
 /* Why the settings can't start one game (`split` NO) or the split-screen
  * group (YES), or nil. */
 - (NSString *)problemForSplitScreen:(BOOL)split {
-    if (!GameInstall.installedFolder)
+    if (!GameInstall.gameFolder)
         return @"Drag the game's folder onto the box in the Game tab first.";
     if (_settings.server == LauncherServerCustom && !_settings.customServer.length)
         return @"Type the other server's address in the Game tab.";

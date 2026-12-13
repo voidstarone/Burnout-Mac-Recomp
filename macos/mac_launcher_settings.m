@@ -3,6 +3,8 @@
  * ARC.
  */
 #import "mac_launcher_settings.h"
+#include "mac_recomplauncher.h"
+#include <string.h>
 
 NSString *const LauncherPublicServer = @"burnout.ratbum.com";
 
@@ -25,6 +27,10 @@ static NSString *const kNamesKey = @"LauncherPlayerNames";
 static NSString *const kGraphicsKey = @"LauncherGraphics";   /* { "<count>": settings } */
 
 NSString *LauncherUserFolder(NSUInteger player) {
+    /* Under RecompLauncher the first player's folder is its data folder, as
+     * in mac_host.m, so these settings reach the game. */
+    const char *data = mac_recomplauncher_data();
+    if (player <= 1 && data) return [NSFileManager.defaultManager stringWithFileSystemRepresentation:data length:strlen(data)];
     NSString *support = [NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES) firstObject];
     NSString *name = player <= 1 ? @"BurnoutPR" : [NSString stringWithFormat:@"BurnoutPR-p%lu", (unsigned long)player];
     return [support stringByAppendingPathComponent:name];

@@ -26,6 +26,7 @@
 #include "mac_tunnel.h"
 #include "mac_gamepad.h"
 #include "mac_game_mode.h"
+#include "mac_recomplauncher.h"
 #import "mac_game_window.h"
 #import "mac_launcher_settings.h"
 #import "mac_launcher_window.h"
@@ -465,10 +466,11 @@ static BOOL is_game_folder(NSString *dir) {
     return LauncherIsGameFolder(dir);
 }
 
-/* The game files inside the app (Contents/Resources/game, put there by
+/* PORT_GAME_FOLDER (how RecompLauncher passes the player's folder), else the
+ * game files inside the app (Contents/Resources/game, put there by
  * macos/package-app.sh or the launcher), or nil. */
 static NSString *bundled_game_folder(void) {
-    return GameInstall.installedFolder;
+    return GameInstall.gameFolder;
 }
 
 /* The game files inside the app (Contents/Resources/game, put there by
@@ -527,6 +529,13 @@ static NSString *find_nls(NSString *userRoot) {
     for (NSString *dir in folders)
         if (is_nls_folder(dir)) return [dir stringByAppendingPathComponent:@"c_1252.nls"];
     return nil;
+}
+
+/* PORT_NLS, the path of c_1252.nls (how RecompLauncher passes the one the
+ * player picked), when that file is there; else NULL. */
+static const char *nls_from_environment(void) {
+    const char *path = getenv("PORT_NLS");
+    return path && *path && access(path, R_OK) == 0 ? path : NULL;
 }
 
 /* Online play: the server comes from --online-server, PORT_ONLINE_SERVER, the
@@ -701,6 +710,12 @@ int main(int argc, char **argv) {
             pad_slot = chosen.pad_slot;
         }
     }
+    /* Started from RecompLauncher's Big Picture mode: full screen unless
+     * told otherwise. */
+    if (full_screen < 0 && mac_recomplauncher_big_picture()) full_screen = 1;
+    /* RecompLauncher's data folder, which it moves and backs up with the
+     * game, wins over the usual per-user place. */
+    if (!user) user = mac_recomplauncher_data();
     if (!user) {
         static char default_user[1024];
         const char *home = getenv("HOME");
@@ -747,6 +762,7 @@ int main(int argc, char **argv) {
         delegate.tileCount = tile_count;
         delegate.gameRoot = game ? [NSString stringWithUTF8String:game] : choose_game_folder();
         if (!delegate.gameRoot) { fprintf(stderr, "no game folder chosen\n"); return 2; }
+        if (!nls) nls = nls_from_environment();
         delegate.nlsPath = nls ? [NSString stringWithUTF8String:nls] : find_nls(delegate.userRoot);
         if (delegate.nlsPath) fprintf(stderr, "PORT_NOTE NLS tables: %s\n", delegate.nlsPath.UTF8String);
         else fprintf(stderr, "PORT_NOTE no c_1252.nls + sortdefault.nls found; pass --nls or put both in %s/nls\n", user);

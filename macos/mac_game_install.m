@@ -19,6 +19,21 @@ static NSError *install_error(NSString *message) {
     return LauncherIsGameFolder(folder) ? folder : nil;
 }
 
+static NSString *environment_folder(void) {
+    const char *path = getenv("PORT_GAME_FOLDER");
+    if (!path || !*path) return nil;
+    NSString *folder = [NSFileManager.defaultManager stringWithFileSystemRepresentation:path length:strlen(path)];
+    return LauncherIsGameFolder(folder) ? folder : nil;
+}
+
++ (NSString *)gameFolder {
+    return environment_folder() ?: [self installedFolder];
+}
+
++ (BOOL)gameFolderFromEnvironment {
+    return environment_folder() != nil;
+}
+
 + (NSURL *)gameFolderIn:(NSURL *)folder {
     if (LauncherIsGameFolder(folder.path)) return folder;
     NSDirectoryEnumerator<NSURL *> *walk =

@@ -10,6 +10,7 @@
  * No game code, no assets and no license data live in this file.
  */
 #import "mac_game_window.h"
+#include "mac_recomplauncher.h"
 #import <Metal/Metal.h>
 #include <math.h>
 
@@ -280,8 +281,9 @@ NSRect GameTileFrame(NSScreen *screen, unsigned index, unsigned count) {
     window.contentView = view;
     window.delegate = self;
     [window center];
-    /* Restores the frame from the last run, if there was one. */
-    [window setFrameAutosaveName:kFrameAutosaveName];
+    /* Restores the frame from the last run, if there was one. Under
+     * RecompLauncher nothing is kept outside its data folder. */
+    if (!mac_recomplauncher_active()) [window setFrameAutosaveName:kFrameAutosaveName];
     [window makeFirstResponder:view];
     return self;
 }
@@ -356,12 +358,12 @@ NSRect GameTileFrame(NSScreen *screen, unsigned index, unsigned count) {
 }
 
 - (void)windowDidEnterFullScreen:(NSNotification *)note {
-    [NSUserDefaults.standardUserDefaults setBool:YES forKey:kFullScreenKey];
+    if (!mac_recomplauncher_active()) [NSUserDefaults.standardUserDefaults setBool:YES forKey:kFullScreenKey];
     [NSCursor setHiddenUntilMouseMoves:YES];
 }
 
 - (void)windowDidExitFullScreen:(NSNotification *)note {
-    [NSUserDefaults.standardUserDefaults setBool:NO forKey:kFullScreenKey];
+    if (!mac_recomplauncher_active()) [NSUserDefaults.standardUserDefaults setBool:NO forKey:kFullScreenKey];
     [self fitWindowToGame];
 }
 
