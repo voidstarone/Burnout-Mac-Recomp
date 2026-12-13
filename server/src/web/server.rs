@@ -32,7 +32,10 @@ pub fn secure(mut response: Response) -> Response {
     response.set_header("strict-transport-security", "max-age=63072000; includeSubDomains");
     response.set_header("x-content-type-options", "nosniff");
     response.set_header("x-frame-options", "DENY");
-    response.set_header("referrer-policy", "no-referrer");
+    // Not no-referrer: Firefox then sends `Origin: null` on form posts, and
+    // the CSRF origin check refuses them. same-origin still sends nothing to
+    // other sites.
+    response.set_header("referrer-policy", "same-origin");
     response.set_header("cross-origin-opener-policy", "same-origin");
     response.set_header("cross-origin-resource-policy", "same-origin");
     response.set_header("permissions-policy", "camera=(), microphone=(), geolocation=(), payment=(), usb=()");
@@ -223,6 +226,7 @@ mod tests {
             assert!(response.has_header(header), "{header}");
         }
         assert_eq!(response.header("cache-control"), Some("no-store"));
+        assert_eq!(response.header("referrer-policy"), Some("same-origin"));
         assert!(!CSP.contains("unsafe"));
     }
 }
