@@ -1,5 +1,7 @@
 # Burnout Paradise: The Ultimate Box – macOS port
 
+<a href="https://recomplauncher.com"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a>
+
 The PC version of **Burnout Paradise: The Ultimate Box** as a native macOS app for Apple Silicon
 (arm64). The game's x86-32 code is translated on the fly by a clean-room Cranelift JIT (`jit/`), a
 Windows runtime written for this project replaces kernel32/user32/Winsock/DirectInput/XInput,
@@ -51,6 +53,12 @@ click Open Anyway in System Settings > Privacy & Security, or run
 `xattr -dr com.apple.quarantine /Applications/BurnoutPR.app`. Drop your game folder onto the
 launcher's drop box. The NLS tables still come from a Wine install or
 `~/Library/Application Support/BurnoutPR/nls/` (see [What you need](#what-you-need)).
+
+[RecompLauncher](https://recomplauncher.com) installs and updates the release too, from the
+`recomplauncher.json` in its zip: it asks for your game folder (used where it is, not moved) and,
+optionally, `c_1252.nls`, then opens this launcher with them (`PORT_GAME_FOLDER`, `PORT_NLS`), and
+keeps saves, graphics settings, caches and the log in its own data folder for the game
+(`RECOMPLAUNCHER_DATA`).
 
 ## Build
 
@@ -113,14 +121,15 @@ out/macos/burnout-mac                                                   # the la
 out/macos/burnout-mac --game "/path/to/Burnout Paradise The Ultimate Box" # straight into the game
 ```
 
-Any option skips the launcher. Without `--game` the game comes from the app, then the folder chosen
+Any option skips the launcher. Started from RecompLauncher's Big Picture mode, the game opens in
+full screen unless the window mode says otherwise. Without `--game` the game comes from the app, then the folder chosen
 last time, then a folder picker.
 
 | Option | Effect |
 | --- | --- |
-| `--game <dir>` | game folder (otherwise the one in the app, the remembered one, or a folder picker) |
-| `--user <dir>` | saves, caches and log; default `~/Library/Application Support/BurnoutPR` |
-| `--nls <file>` | path to `c_1252.nls` (`sortdefault.nls` must sit next to it) |
+| `--game <dir>` | game folder (otherwise `PORT_GAME_FOLDER`, the one in the app, the remembered one, or a folder picker) |
+| `--user <dir>` | saves, caches and log; default `RECOMPLAUNCHER_DATA` when RecompLauncher sets it, else `~/Library/Application Support/BurnoutPR` |
+| `--nls <file>` | path to `c_1252.nls` (`sortdefault.nls` must sit next to it); otherwise `PORT_NLS`, then the places in [What you need](#what-you-need) |
 | `--fullscreen`, `--windowed` | start in native full screen or in a window (the choice is remembered) |
 | `--skip-intro` | skip the logo videos and the city tour |
 | `--auto-enter` | press Enter every 1.5 s until a key is pressed or 75 s pass, through the start screens (unattended tests only: it also confirms car choice and entering the world) |

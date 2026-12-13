@@ -1,6 +1,13 @@
 # Changelog
 
 ## Unreleased
+- **RecompLauncher support**: `recomplauncher.json` at the top of the release zip, beside
+  `BurnoutPR.app`. RecompLauncher asks for the game folder (and optionally `c_1252.nls`) and opens
+  the app's own launcher with them, through `PORT_GAME_FOLDER` and `PORT_NLS`: the game folder is
+  used where it is, not moved into the app. `RECOMPLAUNCHER_DATA` is the user folder when set (the
+  launcher's graphics are written there too), and RecompLauncher backs up `Save`, `config.ini` and
+  `controls.ini`. Big Picture mode opens in full screen; under RecompLauncher the window size and
+  full-screen choice are not kept in the user defaults.
 - **Licence: AGPL-3.0-or-later**: the project is now under the GNU Affero General Public License,
   version 3 or later (`LICENSE`), including the online server: whoever runs a changed server for
   others must offer its source. The original port by zwaetschge keeps its MIT notice
