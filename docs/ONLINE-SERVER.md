@@ -197,7 +197,7 @@ Security measures (rules in [ONLINE-SECURITY.md](ONLINE-SECURITY.md)):
   nothing but a redirect to the configured origin (never to the `Host` sent)
   and ACME challenge files.
 - Only requests naming the site in `Host` are answered (421 otherwise).
-- Passwords: Argon2id as in the game; web-set passwords 8 to 29 printable
+- Passwords: Argon2id as in the game; web-set passwords 8 to 19 printable
   ASCII characters (the game's limit) and not the name. At most 2 hashes run
   at once (each takes about 19 MiB); more wait, then get 503.
 - Sessions: a random 256-bit token in a `__Host-session` cookie (`Secure`,

@@ -2,10 +2,10 @@
 //!
 //! The same accounts as the game: a name and password made here sign in to
 //! the game and the other way round. Names follow the game's rules
-//! (crate::accounts::AccountName); passwords must also fit the game (1 to 29
-//! printable ASCII characters, crate::lobby::password), and a password set
-//! on the website must in addition be at least [`MIN_WEB_PASSWORD_LEN`]
-//! characters and differ from the name.
+//! (crate::accounts::AccountName); passwords must also fit the game
+//! (printable ASCII, crate::lobby::password), and a password set on the
+//! website must in addition be [`MIN_WEB_PASSWORD_LEN`] to
+//! [`MAX_WEB_PASSWORD_LEN`] characters and differ from the name.
 //!
 //! Failed log-ins count in the game's own throttle (per account and per
 //! address), so guesses spread over both places add up. The answer to a
@@ -23,6 +23,12 @@ use crate::login_guard::loggable_name;
 
 /// Shortest password the website accepts for a new account or a change.
 pub const MIN_WEB_PASSWORD_LEN: usize = 8;
+/// Longest password the website accepts for a new account or a change: what
+/// the game's sign-in box takes. The protocol carries up to
+/// [`MAX_PASSWORD_LEN`] characters, but the box stops at 19 (measured
+/// 2026-12-13: a 29-character password arrived as its first 19), so a longer
+/// password set here could never be typed in the game.
+pub const MAX_WEB_PASSWORD_LEN: usize = 19;
 
 const WRONG_LOGIN: &str = "Wrong name or password.";
 pub(super) const THROTTLED: &str = "Too many attempts. Wait a few minutes, then try again.";
@@ -34,9 +40,9 @@ pub(super) fn new_password_problem(name: &str, password: &str, confirm: &str) ->
     if password != confirm {
         return Some("The two passwords differ.".to_owned());
     }
-    if password.len() < MIN_WEB_PASSWORD_LEN || password.len() > MAX_PASSWORD_LEN {
+    if password.len() < MIN_WEB_PASSWORD_LEN || password.len() > MAX_WEB_PASSWORD_LEN {
         return Some(format!(
-            "Use {MIN_WEB_PASSWORD_LEN} to {MAX_PASSWORD_LEN} characters: the game cannot take longer passwords."
+            "Use {MIN_WEB_PASSWORD_LEN} to {MAX_WEB_PASSWORD_LEN} characters: the game's sign-in box cannot take longer passwords."
         ));
     }
     if !password.bytes().all(|b| (0x20..0x7f).contains(&b)) {
@@ -77,7 +83,7 @@ pub fn signup_page(site: &Site, visit: &Visit, problem: Option<&str>, name: &str
         csrf = csrf_field(&csrf),
         name = html::esc(name),
         min = MIN_WEB_PASSWORD_LEN,
-        max = MAX_PASSWORD_LEN,
+        max = MAX_WEB_PASSWORD_LEN,
     );
     let status = if problem.is_empty() { 200 } else { 422 };
     Response::html(status, page("Sign up", Section::SignUp, &visit.viewer(&csrf), &main))
@@ -231,9 +237,9 @@ pub fn account_page(site: &Site, visit: &Visit, code: Option<&str>, problem: Opt
 {csrf_field}
 <input type="text" name="username" value="{name}" autocomplete="username" hidden>
 <label>Current password <input type="password" name="current" required maxlength="{max}" autocomplete="current-password"></label>
-<label>New password <input type="password" name="password" required minlength="{min}" maxlength="{max}" autocomplete="new-password"></label>
-<label>New password again <input type="password" name="confirm" required minlength="{min}" maxlength="{max}" autocomplete="new-password"></label>
-<p class="hint">{min} to {max} characters. Changing it signs out every other browser and the game's saved log-in, and removes every device from notifications.</p>
+<label>New password <input type="password" name="password" required minlength="{min}" maxlength="{new_max}" autocomplete="new-password"></label>
+<label>New password again <input type="password" name="confirm" required minlength="{min}" maxlength="{new_max}" autocomplete="new-password"></label>
+<p class="hint">{min} to {new_max} characters (the game's sign-in box takes no more). Changing it signs out every other browser and the game's saved log-in, and removes every device from notifications.</p>
 <button type="submit">Change password</button>
 </form>
 </section>
@@ -247,6 +253,7 @@ pub fn account_page(site: &Site, visit: &Visit, code: Option<&str>, problem: Opt
         csrf_field = csrf_field(&csrf),
         min = MIN_WEB_PASSWORD_LEN,
         max = MAX_PASSWORD_LEN,
+        new_max = MAX_WEB_PASSWORD_LEN,
     );
     let status = if problem.is_some() { 422 } else { 200 };
     Response::html(status, page("Account", Section::Account, &visit.viewer(&csrf), &main))
@@ -346,7 +353,8 @@ mod tests {
         assert_eq!(new_password_problem("Racer", "longenough", "longenough"), None);
         assert!(new_password_problem("Racer", "longenough", "different1").is_some());
         assert!(new_password_problem("Racer", "short", "short").is_some());
-        assert!(new_password_problem("Racer", &"x".repeat(30), &"x".repeat(30)).is_some());
+        assert_eq!(new_password_problem("Racer", &"x".repeat(19), &"x".repeat(19)), None, "the game's box holds 19");
+        assert!(new_password_problem("Racer", &"x".repeat(20), &"x".repeat(20)).is_some());
         assert!(new_password_problem("Racer", "p\u{e4}sswords", "p\u{e4}sswords").is_some());
         assert!(new_password_problem("Racer12345", "RACER12345", "RACER12345").is_some());
     }

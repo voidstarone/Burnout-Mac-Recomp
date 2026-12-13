@@ -11,8 +11,8 @@
 //! the name exists or has a code.
 
 use super::account::{
-    check_current_password, field, new_password_problem, revoke_everything, BUSY, FAILED, MIN_WEB_PASSWORD_LEN,
-    THROTTLED,
+    check_current_password, field, new_password_problem, revoke_everything, BUSY, FAILED, MAX_WEB_PASSWORD_LEN,
+    MIN_WEB_PASSWORD_LEN, THROTTLED,
 };
 use super::form::Form;
 use super::html::{self, csrf_field, notice, page, Section, Tone};
@@ -123,7 +123,7 @@ pub fn forgot_page(site: &Site, visit: &Visit, problem: Option<&str>, name: &str
         csrf = csrf_field(&csrf),
         name = html::esc(name),
         min = MIN_WEB_PASSWORD_LEN,
-        max = MAX_PASSWORD_LEN,
+        max = MAX_WEB_PASSWORD_LEN,
     );
     let status = match problem {
         None => 200,
