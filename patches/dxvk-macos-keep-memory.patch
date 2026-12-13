@@ -1,0 +1,316 @@
+diff --git a/src/dxvk/dxvk_memory.cpp b/src/dxvk/dxvk_memory.cpp
+index fc18044..7fa8e90 100644
+--- a/src/dxvk/dxvk_memory.cpp
++++ b/src/dxvk/dxvk_memory.cpp
+@@ -3,6 +3,7 @@
+ #include <sstream>
+ 
+ #include "../util/util_bit.h"
++#include "../util/util_env.h"
+ 
+ #include "dxvk_device.h"
+ #include "dxvk_memory.h"
+@@ -279,6 +280,11 @@ namespace dxvk {
+ 
+ 
+   DxvkResourceAllocation::~DxvkResourceAllocation() {
++    // Port: hand dedicated memory and the resource bound to it to the
++    // keeper instead of destroying them (PORT_DXVK_KEEP_CHUNKS=2).
++    bool keepMemory = unlikely(m_flags.test(DxvkAllocationFlag::OwnsMemory))
++      && m_memory && !m_sparsePageTable && m_allocator->m_keeper.keepsDedicated();
++
+     if (unlikely(m_kmtLocal)) {
+       D3DKMT_DESTROYALLOCATION destroy = { };
+       destroy.hDevice = m_allocator->device()->kmtLocal();
+@@ -290,7 +296,7 @@ namespace dxvk {
+       if (unlikely(m_bufferViews))
+         delete m_bufferViews;
+ 
+-      if (unlikely(m_flags.test(DxvkAllocationFlag::OwnsBuffer))) {
++      if (unlikely(m_flags.test(DxvkAllocationFlag::OwnsBuffer)) && !keepMemory) {
+         auto vk = m_allocator->device()->vkd();
+         vk->vkDestroyBuffer(vk->device(), m_buffer, nullptr);
+       }
+@@ -300,13 +306,18 @@ namespace dxvk {
+       if (likely(m_imageViews))
+         delete m_imageViews;
+ 
+-      if (likely(m_flags.test(DxvkAllocationFlag::OwnsImage))) {
++      if (likely(m_flags.test(DxvkAllocationFlag::OwnsImage)) && !keepMemory) {
+         auto vk = m_allocator->device()->vkd();
+         vk->vkDestroyImage(vk->device(), m_image, nullptr);
+       }
+     }
+ 
+-    if (unlikely(m_flags.test(DxvkAllocationFlag::OwnsMemory))) {
++    if (unlikely(keepMemory)) {
++      m_allocator->m_keeper.keepDedicated(m_memory,
++        m_flags.test(DxvkAllocationFlag::OwnsBuffer) ? m_buffer : VK_NULL_HANDLE,
++        m_flags.test(DxvkAllocationFlag::OwnsImage) ? m_image : VK_NULL_HANDLE,
++        m_size);
++    } else if (unlikely(m_flags.test(DxvkAllocationFlag::OwnsMemory))) {
+       auto vk = m_allocator->device()->vkd();
+       vk->vkFreeMemory(vk->device(), m_memory, nullptr);
+ 
+@@ -798,6 +809,10 @@ namespace dxvk {
+         delete m_memTypes[i].sharedCache;
+     }
+ 
++    // The device is idle now, so memory kept alive for the
++    // port's MoltenVK experiment can be released as well
++    m_keeper.releaseAll(*vk);
++
+     // Now that no allocations are alive, we can free chunks
+     for (uint32_t i = 0; i < m_memHeapCount; i++)
+       freeEmptyChunksInHeap(m_memHeaps[i], VkDeviceSize(-1), high_resolution_clock::time_point());
+@@ -1547,6 +1562,7 @@ namespace dxvk {
+ 
+     auto& chunk = pool.chunks[chunkIndex];
+     chunk.unusedTime = high_resolution_clock::time_point();
++    chunk.keptEmpty = false;
+ 
+     auto allocation = m_allocationPool.create(this, &type);
+ 
+@@ -1792,6 +1808,16 @@ namespace dxvk {
+           shouldFree = time - chunk.unusedTime >= std::chrono::seconds(20);
+       }
+ 
++      if (shouldFree && m_keeper.keepsChunks()) {
++        // Port: keep the chunk in the pool for reuse instead of freeing it
++        if (!chunk.keptEmpty) {
++          chunk.keptEmpty = true;
++          m_keeper.noteKeptChunk(type.index, &pool == &type.mappedPool, chunk.memory.size);
++        }
++
++        shouldFree = false;
++      }
++
+       if (shouldFree) {
+         freeDeviceMemory(type, chunk.memory);
+         heapAllocated -= chunk.memory.size;
+@@ -2798,4 +2824,105 @@ namespace dxvk {
+     }
+   }
+ 
++
++  DxvkMemoryKeeper::DxvkMemoryKeeper()
++  : m_mode(readMode()) {
++    static const char* names[] = { "off (stock DXVK)", "keep chunks", "keep chunks and dedicated allocations" };
++    Logger::info(str::format("Memory keeper: PORT_DXVK_KEEP_CHUNKS mode ", m_mode.load(), ": ", names[m_mode.load()]));
++  }
++
++
++  void DxvkMemoryKeeper::noteKeptChunk(
++          uint32_t              memoryType,
++          bool                  mapped,
++          VkDeviceSize          size) {
++    std::lock_guard lock(m_mutex);
++
++    m_chunkCount += 1u;
++    m_chunkBytes += size;
++
++    if (shouldLogLocked()) {
++      Logger::info(str::format("Memory keeper: kept empty chunk of ", size >> 20u, " MiB (type ", memoryType,
++        mapped ? ", mapped pool" : ", device pool", ") that would have been freed. ", totalsLocked()));
++    }
++  }
++
++
++  void DxvkMemoryKeeper::keepDedicated(
++          VkDeviceMemory        memory,
++          VkBuffer              buffer,
++          VkImage               image,
++          VkDeviceSize          size) {
++    std::lock_guard lock(m_mutex);
++
++    m_dedicated.push_back({ memory, buffer, image });
++    m_dedicatedCount += 1u;
++    m_dedicatedBytes += size;
++
++    if (shouldLogLocked()) {
++      Logger::info(str::format("Memory keeper: kept dedicated ", image ? "image" : (buffer ? "buffer" : "memory"),
++        " allocation of ", size >> 10u, " KiB that would have been freed. ", totalsLocked()));
++    }
++  }
++
++
++  void DxvkMemoryKeeper::releaseAll(const vk::DeviceFn& vk) {
++    std::lock_guard lock(m_mutex);
++
++    if (m_mode.exchange(ModeOff) != ModeOff)
++      Logger::info(str::format("Memory keeper: releasing kept memory at device teardown. ", totalsLocked()));
++
++    for (const auto& entry : m_dedicated) {
++      vk.vkDestroyBuffer(vk.device(), entry.buffer, nullptr);
++      vk.vkDestroyImage(vk.device(), entry.image, nullptr);
++      vk.vkFreeMemory(vk.device(), entry.memory, nullptr);
++    }
++
++    m_dedicated.clear();
++  }
++
++
++  uint32_t DxvkMemoryKeeper::readMode() {
++    std::string value = env::getEnvVar("PORT_DXVK_KEEP_CHUNKS");
++
++    if (value == "0")
++      return ModeOff;
++    if (value == "1")
++      return ModeChunks;
++    if (value == "2")
++      return ModeDedicated;
++
++    if (!value.empty())
++      Logger::warn(str::format("Memory keeper: ignoring PORT_DXVK_KEEP_CHUNKS=", value, ", expected 0, 1 or 2"));
++
++#ifdef __APPLE__
++    return ModeDedicated;
++#else
++    return ModeOff;
++#endif
++  }
++
++
++  bool DxvkMemoryKeeper::shouldLogLocked() {
++    // Report the first few events one by one, then at most one line
++    // every ten seconds; each line carries the running totals.
++    static constexpr uint64_t BurstCount = 16u;
++    static constexpr auto Interval = std::chrono::seconds(10);
++
++    auto now = high_resolution_clock::now();
++
++    if (m_eventsLogged >= BurstCount && now - m_lastLog < Interval)
++      return false;
++
++    m_eventsLogged += 1u;
++    m_lastLog = now;
++    return true;
++  }
++
++
++  std::string DxvkMemoryKeeper::totalsLocked() const {
++    return str::format("Totals: ", m_chunkCount, " chunk frees skipped (", m_chunkBytes >> 20u, " MiB), ",
++      m_dedicatedCount, " dedicated frees skipped (", m_dedicatedBytes >> 20u, " MiB parked)");
++  }
++
+ }
+diff --git a/src/dxvk/dxvk_memory.h b/src/dxvk/dxvk_memory.h
+index a8e4486..0705dff 100644
+--- a/src/dxvk/dxvk_memory.h
++++ b/src/dxvk/dxvk_memory.h
+@@ -88,6 +88,9 @@ namespace dxvk {
+     /// Whether defragmentation can be performed on this chunk.
+     /// Only relevant for chunks in non-mappable device memory.
+     VkBool32 canMove = true;
++    /// Whether an empty chunk that the allocator wanted to free has
++    /// been kept and reported once since it last held an allocation.
++    bool keptEmpty = false;
+ 
+     void addAllocation(DxvkResourceAllocation* allocation);
+     void removeAllocation(DxvkResourceAllocation* allocation);
+@@ -1112,6 +1115,96 @@ namespace dxvk {
+   };
+ 
+ 
++  /**
++   * \brief Policy that keeps device memory alive for the whole run
++   *
++   * Port experiment for MoltenVK: after a long session the Metal driver
++   * reports an invalid resource for a command buffer, which looks like
++   * memory being freed while Metal still tracks it. With this policy,
++   * empty chunks stay in their pool (they are still reused) instead of
++   * being freed, and dedicated allocations are parked together with their
++   * image or buffer until the allocator is destroyed.
++   *
++   * PORT_DXVK_KEEP_CHUNKS: 0 = stock DXVK, 1 = keep chunks only,
++   * 2 = keep chunks and dedicated allocations. Default: 2 on macOS, 0 elsewhere.
++   */
++  class DxvkMemoryKeeper {
++
++  public:
++
++    DxvkMemoryKeeper();
++
++    DxvkMemoryKeeper(const DxvkMemoryKeeper&) = delete;
++    DxvkMemoryKeeper& operator = (const DxvkMemoryKeeper&) = delete;
++
++    bool keepsChunks() const {
++      return m_mode.load() >= ModeChunks;
++    }
++
++    bool keepsDedicated() const {
++      return m_mode.load() >= ModeDedicated;
++    }
++
++    /**
++     * \brief Records an empty chunk that stock DXVK would have freed
++     */
++    void noteKeptChunk(
++            uint32_t              memoryType,
++            bool                  mapped,
++            VkDeviceSize          size);
++
++    /**
++     * \brief Takes ownership of a dedicated allocation instead of freeing it
++     *
++     * The memory, and the buffer or image bound to it, stay alive
++     * until \ref releaseAll is called.
++     */
++    void keepDedicated(
++            VkDeviceMemory        memory,
++            VkBuffer              buffer,
++            VkImage               image,
++            VkDeviceSize          size);
++
++    /**
++     * \brief Stops keeping memory and frees parked dedicated allocations
++     *
++     * Called when the allocator is destroyed, i.e. the device is idle.
++     */
++    void releaseAll(const vk::DeviceFn& vk);
++
++  private:
++
++    static constexpr uint32_t ModeOff       = 0u;
++    static constexpr uint32_t ModeChunks    = 1u;
++    static constexpr uint32_t ModeDedicated = 2u;
++
++    struct KeptDedicated {
++      VkDeviceMemory memory;
++      VkBuffer       buffer;
++      VkImage        image;
++    };
++
++    std::atomic<uint32_t>       m_mode = { ModeOff };
++
++    dxvk::mutex                 m_mutex;
++    std::vector<KeptDedicated>  m_dedicated;
++
++    uint64_t      m_chunkCount      = 0u;
++    VkDeviceSize  m_chunkBytes      = 0u;
++    uint64_t      m_dedicatedCount  = 0u;
++    VkDeviceSize  m_dedicatedBytes  = 0u;
++    uint64_t      m_eventsLogged    = 0u;
++    high_resolution_clock::time_point m_lastLog = { };
++
++    static uint32_t readMode();
++
++    bool shouldLogLocked();
++
++    std::string totalsLocked() const;
++
++  };
++
++
+   /**
+    * \brief Memory allocator
+    * 
+@@ -1400,6 +1493,8 @@ namespace dxvk {
+     alignas(CACHE_LINE_SIZE)
+     DxvkRelocationList        m_relocations;
+ 
++    DxvkMemoryKeeper          m_keeper;
++
+     DxvkDeviceMemory allocateDeviceMemory(
+             DxvkMemoryType&       type,
+             VkDeviceSize          size,
