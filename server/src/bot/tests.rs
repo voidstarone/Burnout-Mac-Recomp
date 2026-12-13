@@ -13,7 +13,7 @@ use crate::lobby::messages::BuddyTarget;
 use crate::lobby::session::{LobbyServices, LobbySession};
 use crate::random::FixedEntropy;
 use crate::relay::Relay;
-use crate::throttle::{LoginThrottle, SystemClock, ThrottlePolicy};
+use crate::throttle::SystemClock;
 use std::collections::VecDeque;
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -28,9 +28,19 @@ impl WallClock for FixedWallClock {
 
 fn services() -> LobbyServices {
     let games = Arc::new(GameDirectory::default());
+    let accounts: Arc<dyn crate::accounts::AccountStore> = Arc::new(MemoryAccounts::new(FixedEntropy(1)));
+    let mailboxes = Arc::new(Mailboxes::default());
+    let friends = crate::lobby::friend_service::FriendService::new(
+        accounts.clone(),
+        Arc::new(crate::friends::MemoryFriends::default()),
+        Arc::new(crate::lobby::friend_activity::FriendActivity::default()),
+        mailboxes.clone(),
+    );
     LobbyServices {
-        accounts: Arc::new(MemoryAccounts::new(FixedEntropy(1))),
-        logins: Arc::new(LoginThrottle::new(ThrottlePolicy::default(), SystemClock)),
+        accounts,
+        news: None,
+        friends,
+        logins: Arc::new(crate::login_guard::LoginGuard::standard(SystemClock)),
         signups: Arc::new(crate::signups::SignupLimit::new(Default::default(), SystemClock)),
         login_tokens: Arc::new(crate::login_tokens::MemoryLoginTokens::new(FixedEntropy(0x5c))),
         wall_clock: Arc::new(FixedWallClock),
@@ -38,7 +48,7 @@ fn services() -> LobbyServices {
         settings: Arc::new(crate::settings::MemorySettings::default()),
         relay: Arc::new(Relay::new(games.clone(), Default::default())),
         games,
-        mailboxes: Arc::new(Mailboxes::default()),
+        mailboxes,
         server_seat: ServerSeat { user_id: 0x7fff_0000, address: Ipv4Addr::LOCALHOST },
     }
 }

@@ -7,6 +7,7 @@ use super::fields::{percent_decode, FieldError, FieldLimits, Fields};
 use super::packet::{Packet, Tag};
 use crate::accounts::{AccountName, CompanionSlot};
 use crate::login_tokens::LoginToken;
+use crate::news::NewsLink;
 use std::fmt;
 use std::net::Ipv4Addr;
 
@@ -273,16 +274,24 @@ pub struct BuddyTarget {
 /// Item 8 holds the online settings (read from the store at +0x7D0). After it
 /// arrives the game connects to `BUDDY_SERVER`:`BUDDY_PORT` (0x00803080,
 /// called from 0x0080AF50); without them it reports the servers unavailable.
-/// Other keys it reads there (NEWS_DATE, ETOKEN_URL, GPS_REGIONS, CHAL_SKEY,
-/// ROAD_RULES_SKEY, ROAD_RULES_RESET_DATE, TELE_DISABLE, FEVER_CARRIERS) have
-/// defaults and are not sent yet.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct NewsItemReply {
+///
+/// The news text is not in the item: `NEWS_URL` names a page the game
+/// fetches over HTTP when its news screen asks for it (UI message 0x127,
+/// 0x00668C10; URL chosen by 0x00802CD0, used as a printf format, so it must
+/// hold no `%`). Without it the game falls back to a dead EA address.
+/// `NEWS_DATE` (a number, 0x0085F160) marks the news as new while it is at
+/// least the `LAST` of the `pers` reply (0x008030E0); `LAST` is not sent, so
+/// it counts as 1. Other keys read here (ETOKEN_URL, GPS_REGIONS, CHAL_SKEY,
+/// ROAD_RULES_SKEY, ROAD_RULES_RESET_DATE, TELE_DISABLE, FEVER_CARRIERS,
+/// TOS_URL, LIVE_NEWS_URL, LIVE_NEWS2_URL) have defaults and are not sent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewsItemReply<'a> {
     pub item: u8,
     pub buddy: BuddyTarget,
+    pub news: Option<&'a NewsLink>,
 }
 
-impl NewsItemReply {
+impl NewsItemReply<'_> {
     /// The item holding the online settings.
     pub const SETTINGS: u8 = 8;
 
@@ -290,9 +299,13 @@ impl NewsItemReply {
         assert!(self.item <= 9, "news items are single digits");
         let code = Tag::new(&[b'n', b'e', b'w', b'0' + self.item]);
         let fields = if self.item == Self::SETTINGS {
-            Fields::new()
+            let fields = Fields::new()
                 .with("BUDDY_SERVER", self.buddy.address.to_string())
-                .with("BUDDY_PORT", self.buddy.port.to_string())
+                .with("BUDDY_PORT", self.buddy.port.to_string());
+            match self.news {
+                Some(news) => fields.with("NEWS_URL", news.url()).with("NEWS_DATE", news.date().to_string()),
+                None => fields,
+            }
         } else {
             Fields::new().with("SERVER", "paradise-server")
         };
@@ -300,8 +313,7 @@ impl NewsItemReply {
     }
 }
 
-/// `fget TAG=F`: the friends list. The game (0x008052A0) reads the field the
-/// tag names as a comma-separated list of name, status pairs.
+/// `fget TAG=F`: the friends list (reply: [`super::friend_messages::FriendListReply`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FgetRequest {
     pub tag: String,
@@ -317,18 +329,6 @@ impl FgetRequest {
             return Err(MessageError::BadField("TAG"));
         }
         Ok(Self { tag: String::from_utf8(tag.to_vec()).expect("ASCII") })
-    }
-}
-
-/// Reply to `fget`: friends are not stored yet, so the list is always empty.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FgetReply {
-    pub tag: String,
-}
-
-impl FgetReply {
-    pub fn to_packet(&self) -> Packet {
-        Packet::new(FGET, Tag::ZERO, Fields::new().with(self.tag.as_str(), "").encode())
     }
 }
 
@@ -774,26 +774,40 @@ impl SlstRequest {
     }
 }
 
-/// `fupr`: the player's presence for friends, sent on entering a game
-/// (`PRES=1 JOIN=1`: online, and friends may join). Both are flags. With no
-/// friends list kept yet it is only checked and acknowledged with code 0.
+/// `fupr`: the player's presence for friends (builder 0x008058F0), sent on
+/// entering a game (`PRES=1 JOIN=1`: online, and friends may join). `PRES`
+/// is the game's presence number, `JOIN` a flag. The reply is code 0
+/// (0x00805230); the server passes the presence on to the player's friends
+/// (`+fup`, [`super::friend_messages::PresencePush`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FuprRequest {
-    pub present: bool,
+    pub presence: u16,
     pub joinable: bool,
 }
 
 impl FuprRequest {
     const FIELDS: &'static [&'static str] = &["PRES", "JOIN"];
+    const MAX_PRESENCE_LEN: usize = 5;
 
     pub fn parse(packet: &Packet, limits: &FieldLimits) -> Result<Self, MessageError> {
         let fields = request_fields(packet, Self::FIELDS, limits)?;
-        let flag = |key: &'static str| match fields.get(key) {
-            None | Some(b"0") => Ok(false),
-            Some(b"1") => Ok(true),
-            Some(_) => Err(MessageError::BadField(key)),
+        let presence = match fields.get("PRES") {
+            None => 0,
+            Some(value)
+                if !value.is_empty()
+                    && value.len() <= Self::MAX_PRESENCE_LEN
+                    && value.iter().all(u8::is_ascii_digit) =>
+            {
+                String::from_utf8_lossy(value).parse().map_err(|_| MessageError::BadField("PRES"))?
+            }
+            Some(_) => return Err(MessageError::BadField("PRES")),
         };
-        Ok(Self { present: flag("PRES")?, joinable: flag("JOIN")? })
+        let joinable = match fields.get("JOIN") {
+            None | Some(b"0") => false,
+            Some(b"1") => true,
+            Some(_) => return Err(MessageError::BadField("JOIN")),
+        };
+        Ok(Self { presence, joinable })
     }
 
     pub fn reply(&self) -> Packet {
@@ -1103,8 +1117,10 @@ SKU=PC\nSLUS=07604772/US\nSDKVERS=6.4.0.0\nBUILDDATE=\"Feb  2 2009\"\n\0";
 
     #[test]
     fn sele_on_entering_a_game_is_accepted() {
-        let body = b"INGAME=1\nMESGS=1\nMESGTYPES=GPY\nUSERS=0\nGAMES=0\nMYGAME=0\nROOMS=0\nASYNC=0\nUSERSETS=0\nSTATS=0\n\0";
-        let request = SeleRequest::parse(&Packet::new(SELE, Tag::ZERO, body.to_vec()), &FieldLimits::default()).unwrap();
+        let body =
+            b"INGAME=1\nMESGS=1\nMESGTYPES=GPY\nUSERS=0\nGAMES=0\nMYGAME=0\nROOMS=0\nASYNC=0\nUSERSETS=0\nSTATS=0\n\0";
+        let request =
+            SeleRequest::parse(&Packet::new(SELE, Tag::ZERO, body.to_vec()), &FieldLimits::default()).unwrap();
         assert_eq!(request.get("INGAME"), Some(1));
         let reply = SeleReply { accepted: request }.to_packet();
         assert!(reply.body.starts_with(b"INGAME=1\nMYGAME=0\n"));
@@ -1219,7 +1235,10 @@ SKU=PC\nSLUS=07604772/US\nSDKVERS=6.4.0.0\nBUILDDATE=\"Feb  2 2009\"\n\0";
         let request = PersRequest::parse(&Packet::new(PERS, Tag::ZERO, body.to_vec()), &FieldLimits::default()).unwrap();
         assert_eq!(request.persona, b"rat");
         let reply = PersReply { persona: "rat".into(), lobby_key: [0xab; 16], relay_ticket: [0x01; 16] }.to_packet();
-        assert_eq!(reply.body, b"PERS=rat\nLKEY=abababababababababababababababab\nRELAY=01010101010101010101010101010101\n\0");
+        assert_eq!(
+            reply.body,
+            b"PERS=rat\nLKEY=abababababababababababababababab\nRELAY=01010101010101010101010101010101\n\0"
+        );
     }
 
     #[test]
@@ -1228,9 +1247,15 @@ SKU=PC\nSLUS=07604772/US\nSDKVERS=6.4.0.0\nBUILDDATE=\"Feb  2 2009\"\n\0";
         assert_eq!(news(b"NAME=8\n\0"), Ok(NewsRequest::Item(8)));
         assert!(news(b"NAME=10\n\0").is_err());
         let buddy = BuddyTarget { address: Ipv4Addr::new(127, 0, 0, 1), port: 13505 };
-        let packet = NewsItemReply { item: 8, buddy }.to_packet();
+        let packet = NewsItemReply { item: 8, buddy, news: None }.to_packet();
         assert_eq!((packet.command, packet.code), (NEWS, Tag::new(b"new8")));
         assert_eq!(packet.body, b"BUDDY_SERVER=127.0.0.1\nBUDDY_PORT=13505\n\0");
+        let link = NewsLink::new(Ipv4Addr::new(10, 0, 0, 2), 17552, 1_800_000_000);
+        let packet = NewsItemReply { item: 8, buddy, news: Some(&link) }.to_packet();
+        assert_eq!(
+            packet.body,
+            b"BUDDY_SERVER=127.0.0.1\nBUDDY_PORT=13505\nNEWS_URL=http://10.0.0.2:17552/news\nNEWS_DATE=1800000000\n\0"
+        );
         let limits = FieldLimits::default();
         assert_eq!(UsldRequest::parse(&Packet::new(USLD, Tag::ZERO, vec![0]), &limits), Ok(UsldRequest));
         assert!(UsldRequest::parse(&Packet::new(USLD, Tag::ZERO, b"X=1\n\0".to_vec()), &limits).is_err());
@@ -1245,8 +1270,14 @@ SKU=PC\nSLUS=07604772/US\nSDKVERS=6.4.0.0\nBUILDDATE=\"Feb  2 2009\"\n\0";
         assert_eq!(PingReply::parse(&Packet::new(PING, Tag::ZERO, b"TIME=12\n\0".to_vec()), &limits), Ok(PingReply));
         assert!(PingReply::parse(&Packet::new(PING, Tag::ZERO, b"TIME=x\n\0".to_vec()), &limits).is_err());
         let fupr = FuprRequest::parse(&Packet::new(FUPR, Tag::ZERO, b"PRES=1\nJOIN=1\n\0".to_vec()), &limits).unwrap();
-        assert!(fupr.present && fupr.joinable);
-        assert!(FuprRequest::parse(&Packet::new(FUPR, Tag::ZERO, b"PRES=2\n\0".to_vec()), &limits).is_err());
+        assert_eq!(fupr, FuprRequest { presence: 1, joinable: true });
+        assert_eq!(
+            FuprRequest::parse(&Packet::new(FUPR, Tag::ZERO, b"PRES=2\n\0".to_vec()), &limits).unwrap().presence,
+            2
+        );
+        assert!(FuprRequest::parse(&Packet::new(FUPR, Tag::ZERO, b"PRES=-1\n\0".to_vec()), &limits).is_err());
+        assert!(FuprRequest::parse(&Packet::new(FUPR, Tag::ZERO, b"PRES=99999\n\0".to_vec()), &limits).is_err());
+        assert!(FuprRequest::parse(&Packet::new(FUPR, Tag::ZERO, b"JOIN=2\n\0".to_vec()), &limits).is_err());
         let rrlc = Packet::new(Tag::new(b"rrlc"), Tag::ZERO, b"SKEY=\nNUM=10\nIDX=0\nSET=0\n\0".to_vec());
         let stats = StatsRequest::parse(&rrlc, &limits).unwrap();
         assert_eq!((stats.reply().command, stats.reply().body), (Tag::new(b"rrlc"), vec![0]));
@@ -1263,8 +1294,11 @@ SKU=PC\nSLUS=07604772/US\nSDKVERS=6.4.0.0\nBUILDDATE=\"Feb  2 2009\"\n\0";
         let in_game = WhoPush { user_id: 7, persona: "rat".into(), game: Some(3) }.to_packet();
         assert_eq!(in_game.body, b"I=7\nN=rat\nG=3\n\0");
         assert_eq!((who.command, who.code, who.body.as_slice()), (WHO, Tag::ZERO, &b"I=7\nN=rat\n\0"[..]));
-        let fget = FgetRequest::parse(&Packet::new(FGET, Tag::ZERO, b"TAG=F\n\0".to_vec()), &FieldLimits::default()).unwrap();
-        assert_eq!(FgetReply { tag: fget.tag }.to_packet().body, b"F=\n\0");
-        assert!(FgetRequest::parse(&Packet::new(FGET, Tag::ZERO, b"TAG=f;\n\0".to_vec()), &FieldLimits::default()).is_err());
+        let fget =
+            FgetRequest::parse(&Packet::new(FGET, Tag::ZERO, b"TAG=F\n\0".to_vec()), &FieldLimits::default()).unwrap();
+        assert_eq!(fget.tag, "F");
+        assert!(
+            FgetRequest::parse(&Packet::new(FGET, Tag::ZERO, b"TAG=f;\n\0".to_vec()), &FieldLimits::default()).is_err()
+        );
     }
 }

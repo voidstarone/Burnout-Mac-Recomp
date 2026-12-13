@@ -27,7 +27,7 @@ use argon2::Argon2;
 use std::collections::HashMap;
 use std::fmt;
 use std::fs;
-use std::io::{self, Write};
+use std::io;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -40,7 +40,8 @@ pub struct AccountName(String);
 const MIN_NAME_LEN: usize = 3;
 const MAX_NAME_LEN: usize = 16;
 /// Names nobody may register, compared without regard to case.
-const RESERVED_NAMES: &[&str] = &["admin", "administrator", "moderator", "server", "system", "support", "criterion", "ea"];
+const RESERVED_NAMES: &[&str] =
+    &["admin", "administrator", "moderator", "server", "system", "support", "criterion", "ea"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NameError {
@@ -188,6 +189,12 @@ pub trait AccountStore: Send + Sync {
     /// The account with this user ID, for a login that proved it another way
     /// (a login token).
     fn find(&self, id: UserId) -> Option<VerifiedAccount>;
+    /// The account registered under `name` (compared without regard to
+    /// case), for requests that name another player (a friend request).
+    fn find_by_name(&self, name: &AccountName) -> Option<VerifiedAccount>;
+    /// Gives the account a new password (the caller checked the old one).
+    /// Companion accounts have no password and are refused.
+    fn set_password(&self, id: UserId, password: &Password) -> Result<(), AccountError>;
     /// `owner`'s companion account for `slot`, created on first use. The
     /// caller has proved the owner's identity. With `wanted`, the account is
     /// created with that name, or renamed to it, when nobody else has it;
@@ -371,7 +378,10 @@ impl<E: Entropy + Send> AccountStore for MemoryAccounts<E> {
             match accounts.get(&name.key()) {
                 Some(account) => {
                     debug_assert!(account.name.key() == name.key());
-                    Some((VerifiedAccount { name: account.name.clone(), id: account.id }, account.password_hash.clone()))
+                    Some((
+                        VerifiedAccount { name: account.name.clone(), id: account.id },
+                        account.password_hash.clone(),
+                    ))
                 }
                 None => None,
             }
@@ -386,6 +396,31 @@ impl<E: Entropy + Send> AccountStore for MemoryAccounts<E> {
     fn find(&self, id: UserId) -> Option<VerifiedAccount> {
         let accounts = self.accounts.lock().unwrap_or_else(|e| e.into_inner());
         accounts.values().find(|account| account.id == id).map(Account::verified)
+    }
+
+    fn find_by_name(&self, name: &AccountName) -> Option<VerifiedAccount> {
+        let accounts = self.accounts.lock().unwrap_or_else(|e| e.into_inner());
+        accounts.get(&name.key()).map(Account::verified)
+    }
+
+    fn set_password(&self, id: UserId, password: &Password) -> Result<(), AccountError> {
+        // Hash outside the lock: Argon2id is slow on purpose.
+        let password_hash = self.hash(password)?;
+        let mut accounts = self.accounts.lock().unwrap_or_else(|e| e.into_inner());
+        let account = accounts.values_mut().find(|account| account.id == id).ok_or(AccountError::NotAnOwner)?;
+        if account.companion_of.is_some() {
+            return Err(AccountError::NotAnOwner);
+        }
+        let previous = std::mem::replace(&mut account.password_hash, password_hash);
+        if let Some(path) = &self.file {
+            if let Err(e) = save_file(path, &accounts) {
+                if let Some(account) = accounts.values_mut().find(|account| account.id == id) {
+                    account.password_hash = previous;
+                }
+                return Err(e);
+            }
+        }
+        Ok(())
     }
 
     fn companion(
@@ -443,11 +478,17 @@ impl<E: Entropy + Send> MemoryAccounts<E> {
 
     /// Gives the account `from` the name `to`, saving the file; nothing
     /// changes when `to` belongs to another account or the save fails.
-    fn rename(&self, accounts: &mut HashMap<String, Account>, from: &AccountName, to: &AccountName) -> Result<(), AccountError> {
+    fn rename(
+        &self,
+        accounts: &mut HashMap<String, Account>,
+        from: &AccountName,
+        to: &AccountName,
+    ) -> Result<(), AccountError> {
         if to.key() != from.key() && accounts.contains_key(&to.key()) {
             return Err(AccountError::NameTaken);
         }
-        let mut account = accounts.remove(&from.key()).ok_or_else(|| AccountError::Internal("renamed account vanished".into()))?;
+        let mut account =
+            accounts.remove(&from.key()).ok_or_else(|| AccountError::Internal("renamed account vanished".into()))?;
         account.name = to.clone();
         accounts.insert(to.key(), account);
         if let Some(path) = &self.file {
@@ -479,7 +520,8 @@ fn parse_file(text: &str) -> Result<(HashMap<String, Account>, bool), String> {
             [hash] => (None, hash, None),
             [id, hash] => (Some(id), hash, None),
             [id, hash, companion] => {
-                let companion = CompanionOf::parse(companion).ok_or_else(|| format!("line {number}: bad companion field"))?;
+                let companion =
+                    CompanionOf::parse(companion).ok_or_else(|| format!("line {number}: bad companion field"))?;
                 (Some(id), hash, Some(companion))
             }
             _ => return Err(format!("line {number}: too many fields")),
@@ -501,7 +543,9 @@ fn parse_file(text: &str) -> Result<(HashMap<String, Account>, bool), String> {
         // Placeholder ID until every line has been read.
         let account = Account { name, id: id.unwrap_or(UserId::FIRST), password_hash: hash.to_owned(), companion_of };
         match id {
-            Some(_) => { accounts.insert(key, account); }
+            Some(_) => {
+                accounts.insert(key, account);
+            }
             None => without_id.push((key, account)),
         }
     }
@@ -529,18 +573,7 @@ fn save_file(path: &Path, accounts: &HashMap<String, Account>) -> Result<(), Acc
         }
         text.push('\n');
     }
-    let temporary = path.with_extension("tmp");
-    let write = || -> io::Result<()> {
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        let mut file = options.open(&temporary)?;
-        file.write_all(text.as_bytes())?;
-        file.sync_all()?;
-        fs::rename(&temporary, path)
-    };
-    write().map_err(|e| file_error(path, e))
+    crate::private_file::write_private(path, text.as_bytes()).map_err(|e| file_error(path, e))
 }
 
 #[cfg(test)]
@@ -573,7 +606,10 @@ mod tests {
         let second = store.create(&AccountName::parse(b"Other").unwrap(), &password(b"x")).unwrap();
         assert_eq!(second.get(), 2);
         let upper = AccountName::parse(b"RACER").unwrap();
-        assert_eq!(store.verify(&upper, &password(b"hunter2")), Some(VerifiedAccount { name: name.clone(), id: UserId::FIRST }));
+        assert_eq!(
+            store.verify(&upper, &password(b"hunter2")),
+            Some(VerifiedAccount { name: name.clone(), id: UserId::FIRST })
+        );
         assert_eq!(store.verify(&name, &password(b"hunter3")), None);
         assert_eq!(store.verify(&AccountName::parse(b"Nobody").unwrap(), &password(b"hunter2")), None);
         assert_eq!(store.find(UserId::FIRST), Some(VerifiedAccount { name, id: UserId::FIRST }));
@@ -709,6 +745,24 @@ mod tests {
             fs::write(&path, text.replace("companion=1/2", bad)).unwrap();
             assert!(MemoryAccounts::open(FixedEntropy(9), &path).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn password_change_keeps_the_account_and_survives_a_restart() {
+        let path = scratch_file("password-change");
+        let store = MemoryAccounts::open(FixedEntropy(3), &path).unwrap();
+        let name = AccountName::parse(b"Racer").unwrap();
+        let id = store.create(&name, &password(b"old")).unwrap();
+        store.set_password(id, &password(b"new")).unwrap();
+        assert!(store.verify(&name, &password(b"old")).is_none());
+        let reopened = MemoryAccounts::open(FixedEntropy(3), &path).unwrap();
+        assert_eq!(reopened.verify(&name, &password(b"new")).map(|a| a.id), Some(id));
+        let companion = store.companion(id, CompanionSlot::new(2).unwrap(), None).unwrap();
+        assert!(matches!(store.set_password(companion.id, &password(b"x")), Err(AccountError::NotAnOwner)));
+        assert!(matches!(
+            store.set_password(UserId::new(999).unwrap(), &password(b"x")),
+            Err(AccountError::NotAnOwner)
+        ));
     }
 
     #[test]

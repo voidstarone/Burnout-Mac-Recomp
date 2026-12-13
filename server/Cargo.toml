@@ -7,8 +7,22 @@ description = "Online server for the Burnout Paradise port (work in progress: pr
 
 [dependencies]
 argon2 = { version = "0.5", default-features = false, features = ["alloc", "password-hash"] }
-# Already in the tree through argon2; hashes stored login tokens.
+# Unpadded base64url for Web Push keys and the VAPID JWT (already in the tree).
+base64ct = { version = "1", features = ["alloc"] }
+# Already in the tree through argon2; hashes stored login tokens, keys CSRF MACs.
 blake2 = { version = "0.10", default-features = false }
+# The website: form bodies, and the HTTP/1.1 request head (hyper's parser).
+form_urlencoded = "1"
+# Push requests are built as http::Request (web-push-native) and sent by ureq.
+http = "1"
+httparse = "1"
+# ES256 signatures for VAPID (RFC 8292); the curve web-push-native uses.
+p256 = { version = "0.14", default-features = false, features = ["ecdsa", "std"] }
 # TLS 1.3 for the public tunnel (docs/ONLINE-SECURITY.md, rules 1 and 3);
 # no "tls12" feature: older versions are never offered.
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
+# Sends Web Push messages: blocking HTTPS client on the same rustls/aws-lc-rs.
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+# Web Push payload encryption (RFC 8291, aes128gcm); no VAPID feature (its JWT
+# crate pulls in RSA and more): VAPID is signed in src/push/vapid.rs.
+web-push-native = { version = "0.6", default-features = false }

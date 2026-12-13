@@ -6,6 +6,7 @@ pub trait Clock: Send + Sync {
     fn now(&self) -> Instant;
 }
 
+#[derive(Clone, Copy)]
 pub struct SystemClock;
 
 impl Clock for SystemClock {

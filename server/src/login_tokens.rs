@@ -12,6 +12,12 @@
 //! [`LoginTokenStore::owner`] reads a token without using it up, for the
 //! companion sign-in of split screen (crate::accounts, companion accounts).
 //!
+//! The same store, with its own file, lifetime and cap
+//! ([`MemoryLoginTokens::with_limits`]), keeps the website's sessions
+//! (crate::web): a session cookie is a login token that is checked with
+//! [`LoginTokenStore::owner`] on every request and ended with
+//! [`LoginTokenStore::redeem`] at log-out.
+//!
 //! The store can be backed by a file, one token per line: hash (hex), user ID
 //! and expiry (Unix seconds), separated by spaces. It is rewritten whole
 //! (temporary file, then rename) after every change, readable by its owner
@@ -23,7 +29,7 @@ use blake2::{Blake2s256, Digest};
 use std::collections::HashMap;
 use std::fmt;
 use std::fs;
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -102,6 +108,8 @@ pub trait LoginTokenStore: Send + Sync {
     /// in place: a companion sign-in proves the owner without taking the
     /// owner's own next sign-in away (docs/SPLIT-SCREEN.md).
     fn owner(&self, token: &LoginToken, now: u64) -> Option<UserId>;
+    /// Ends every token of `user` (after a password change).
+    fn revoke_user(&self, user: UserId) -> Result<(), TokenError>;
 }
 
 /// Tokens kept in memory, and saved to a file when opened with [`open`].
@@ -111,11 +119,27 @@ pub struct MemoryLoginTokens<E: Entropy + Send> {
     tokens: Mutex<HashMap<TokenHash, Entry>>,
     file: Option<PathBuf>,
     entropy: Mutex<E>,
+    lifetime_secs: u64,
+    max_per_account: usize,
 }
 
 impl<E: Entropy + Send> MemoryLoginTokens<E> {
     pub fn new(entropy: E) -> Self {
-        Self { tokens: Mutex::new(HashMap::new()), file: None, entropy: Mutex::new(entropy) }
+        Self {
+            tokens: Mutex::new(HashMap::new()),
+            file: None,
+            entropy: Mutex::new(entropy),
+            lifetime_secs: TOKEN_LIFETIME_SECS,
+            max_per_account: MAX_TOKENS_PER_ACCOUNT,
+        }
+    }
+
+    /// The same store with another token lifetime and cap per account
+    /// (at least one token).
+    pub fn with_limits(mut self, lifetime_secs: u64, max_per_account: usize) -> Self {
+        self.lifetime_secs = lifetime_secs;
+        self.max_per_account = max_per_account.max(1);
+        self
     }
 
     /// A store saved to `path`, loaded from it if it exists, without the
@@ -131,7 +155,10 @@ impl<E: Entropy + Send> MemoryLoginTokens<E> {
                 .map_err(|reason| TokenError(format!("{}: {reason}", path.display())))?,
         };
         tokens.retain(|_, entry| entry.expires > now);
-        Ok(Self { tokens: Mutex::new(tokens), file: Some(path.to_owned()), entropy: Mutex::new(entropy) })
+        let mut store = Self::new(entropy);
+        store.tokens = Mutex::new(tokens);
+        store.file = Some(path.to_owned());
+        Ok(store)
     }
 
     pub fn len(&self) -> usize {
@@ -159,13 +186,13 @@ impl<E: Entropy + Send> LoginTokenStore for MemoryLoginTokens<E> {
         tokens.retain(|_, entry| entry.expires > now);
         let mut own: Vec<(TokenHash, u64)> =
             tokens.iter().filter(|(_, entry)| entry.user == user).map(|(hash, entry)| (*hash, entry.expires)).collect();
-        if own.len() >= MAX_TOKENS_PER_ACCOUNT {
+        if own.len() >= self.max_per_account {
             own.sort_by_key(|(_, expires)| *expires);
-            for (hash, _) in &own[..=own.len() - MAX_TOKENS_PER_ACCOUNT] {
+            for (hash, _) in &own[..=own.len() - self.max_per_account] {
                 tokens.remove(hash);
             }
         }
-        tokens.insert(token.hash(), Entry { user, expires: now.saturating_add(TOKEN_LIFETIME_SECS) });
+        tokens.insert(token.hash(), Entry { user, expires: now.saturating_add(self.lifetime_secs) });
         self.save(&tokens)?;
         Ok(token)
     }
@@ -183,6 +210,16 @@ impl<E: Entropy + Send> LoginTokenStore for MemoryLoginTokens<E> {
     fn owner(&self, token: &LoginToken, now: u64) -> Option<UserId> {
         let tokens = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
         tokens.get(&token.hash()).filter(|entry| entry.expires > now).map(|entry| entry.user)
+    }
+
+    fn revoke_user(&self, user: UserId) -> Result<(), TokenError> {
+        let mut tokens = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
+        let before = tokens.len();
+        tokens.retain(|_, entry| entry.user != user);
+        if tokens.len() != before {
+            self.save(&tokens)?;
+        }
+        Ok(())
     }
 }
 
@@ -224,18 +261,7 @@ fn save_file(path: &Path, tokens: &HashMap<TokenHash, Entry>) -> Result<(), Toke
     let mut lines: Vec<String> =
         tokens.iter().map(|(hash, entry)| format!("{} {} {}\n", hex(&hash.0), entry.user, entry.expires)).collect();
     lines.sort();
-    let temporary = path.with_extension("tmp");
-    let write = || -> io::Result<()> {
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        let mut file = options.open(&temporary)?;
-        file.write_all(lines.concat().as_bytes())?;
-        file.sync_all()?;
-        fs::rename(&temporary, path)
-    };
-    write().map_err(|e| file_error(path, e))
+    crate::private_file::write_private(path, lines.concat().as_bytes()).map_err(|e| file_error(path, e))
 }
 
 #[cfg(test)]
@@ -287,6 +313,21 @@ mod tests {
         assert_eq!(store.owner(&token, 100 + TOKEN_LIFETIME_SECS), None);
         assert_eq!(store.redeem(&token, 102), Some(user(1)));
         assert_eq!(store.owner(&token, 102), None);
+    }
+
+    #[test]
+    fn revoking_a_user_ends_only_their_tokens() {
+        let store = MemoryLoginTokens::new(Counter(0)).with_limits(60, 2);
+        let first = store.issue(user(1), 100).unwrap();
+        let second = store.issue(user(1), 101).unwrap();
+        let third = store.issue(user(1), 102).unwrap();
+        let other = store.issue(user(2), 100).unwrap();
+        assert_eq!(store.owner(&first, 103), None, "cap of 2 drops the oldest");
+        assert_eq!(store.owner(&third, 159), Some(user(1)));
+        assert_eq!(store.owner(&third, 162), None, "lifetime of 60 s");
+        store.revoke_user(user(1)).unwrap();
+        assert_eq!(store.owner(&second, 103), None);
+        assert_eq!(store.owner(&other, 103), Some(user(2)));
     }
 
     #[test]

@@ -4,8 +4,9 @@
 
 use super::*;
 use rustls::pki_types::ServerName;
-use rustls::{ClientConfig, ClientConnection, RootCertStore};
-use std::io::Write;
+use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
+use std::io::{Read, Write};
+use std::net::TcpStream;
 use std::net::{Ipv4Addr, TcpListener};
 use std::path::PathBuf;
 

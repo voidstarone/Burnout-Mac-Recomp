@@ -9,6 +9,9 @@
 3. QoS HTTP through the tunnel: `/qos/qos` hands out a probe ticket.
 4. One UDP latency probe to the QoS port: proves UDP reaches the server and
    comes back (the relay, UDP 17560, needs the same firewall opening).
+5. The website: HTTPS on --web-port (443) with the security headers, the
+   service worker, and plain HTTP on --http-port (80) redirecting to HTTPS.
+   --no-web skips it.
 
 Uses only the Python standard library. Exits non-zero on the first failure.
 """
@@ -54,6 +57,9 @@ def main():
     parser.add_argument("host")
     parser.add_argument("--port", type=int, default=21841, help="TLS tunnel port (default 21841)")
     parser.add_argument("--ca", help="PEM file to trust instead of the system roots (test servers)")
+    parser.add_argument("--web-port", type=int, default=443, help="website HTTPS port (default 443)")
+    parser.add_argument("--http-port", type=int, default=80, help="website HTTP port, 0 to skip (default 80)")
+    parser.add_argument("--no-web", action="store_true", help="skip the website checks")
     args = parser.parse_args()
 
     context = ssl.create_default_context(cafile=args.ca)
@@ -98,7 +104,59 @@ def main():
             sys.exit(f"FAIL udp: no answer from {public}:{qos_port} (firewall? UDP 17553-17555 and 17560 must be open)")
     seen = socket.inet_ntoa(answer[20:24])
     print(f"ok   udp: probe answered, the server sees this machine as {seen}:{struct.unpack('>H', answer[24:26])[0]}")
+    if not args.no_web:
+        check_website(args, context)
     print("all checks passed")
+
+
+def http_get(stream, host, path):
+    stream.sendall(f"GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n".encode())
+    stream.settimeout(10)
+    head, _, body = read_until_closed(stream, 262144).partition(b"\r\n\r\n")
+    lines = head.decode(errors="replace").split("\r\n")
+    headers = {}
+    for line in lines[1:]:
+        name, _, value = line.partition(":")
+        headers.setdefault(name.strip().lower(), value.strip())
+    return lines[0], headers, body
+
+
+def check_website(args, context):
+    authority = args.host if args.web_port == 443 else f"{args.host}:{args.web_port}"
+    origin = f"https://{authority}"
+    raw = socket.create_connection((args.host, args.web_port), timeout=10)
+    with context.wrap_socket(raw, server_hostname=args.host) as stream:
+        status, headers, body = http_get(stream, authority, "/")
+    if " 200 " not in status + " " or b"Burnout Paradise" not in body:
+        sys.exit(f"FAIL website: {origin}/ answered {status!r}")
+    wanted = {
+        "strict-transport-security": "max-age=",
+        "content-security-policy": "default-src 'none'",
+        "x-frame-options": "DENY",
+        "x-content-type-options": "nosniff",
+    }
+    for name, part in wanted.items():
+        if part not in headers.get(name, ""):
+            sys.exit(f"FAIL website: header {name} missing or wrong: {headers.get(name)!r}")
+    cookie = headers.get("set-cookie", "")
+    if cookie and not all(flag in cookie for flag in ("Secure", "HttpOnly", "SameSite")):
+        sys.exit(f"FAIL website: cookie without Secure/HttpOnly/SameSite: {cookie!r}")
+    print(f"ok   website: {origin}/ with HSTS, CSP and frame protection")
+    raw = socket.create_connection((args.host, args.web_port), timeout=10)
+    with context.wrap_socket(raw, server_hostname=args.host) as stream:
+        status, headers, _ = http_get(stream, authority, "/sw.js")
+    if " 200 " not in status + " " or "javascript" not in headers.get("content-type", ""):
+        sys.exit(f"FAIL website: /sw.js answered {status!r}")
+    print("ok   website: service worker served")
+    if args.http_port:
+        try:
+            with socket.create_connection((args.host, args.http_port), timeout=10) as plain:
+                status, headers, _ = http_get(plain, args.host, "/friends")
+        except OSError as error:
+            sys.exit(f"FAIL http: port {args.http_port}: {error} (TCP 80 forwarded? --http-port 0 skips this)")
+        if " 301 " not in status + " " or headers.get("location") != f"{origin}/friends":
+            sys.exit(f"FAIL http: expected a redirect to {origin}/friends, got {status!r} {headers.get('location')!r}")
+        print(f"ok   http: port {args.http_port} redirects to {origin}")
 
 
 if __name__ == "__main__":

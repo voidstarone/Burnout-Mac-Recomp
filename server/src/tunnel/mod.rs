@@ -18,16 +18,16 @@
 //! Certificates are read from PEM files and reread when the files change, so
 //! a renewal (Let's Encrypt, certbot) needs no restart.
 
-use crate::serving::{ListenerLimits, StreamService, TimedStream};
+use crate::serving::{spawn_tls_listener, ListenerLimits, StreamService, TimedStream};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
-use rustls::{ServerConfig, ServerConnection, StreamOwned};
+use rustls::ServerConfig;
 use std::collections::HashMap;
 use std::fmt;
-use std::io::{self, Read};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::io;
+use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -152,6 +152,14 @@ pub fn server_config(certificate: Arc<ReloadingCertificate>) -> Arc<ServerConfig
     Arc::new(config)
 }
 
+/// The same TLS 1.3 configuration for the website, offering HTTP/1.1 by
+/// ALPN.
+pub fn web_server_config(certificate: Arc<ReloadingCertificate>) -> Arc<ServerConfig> {
+    let mut config = (*server_config(certificate)).clone();
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Arc::new(config)
+}
+
 /// The services behind the tunnel, by the server port the game asked for.
 #[derive(Default, Clone)]
 pub struct TunnelRoutes {
@@ -169,40 +177,35 @@ impl TunnelRoutes {
     }
 }
 
-/// Completes the handshake, reads the header and hands the stream to the
-/// service it names.
-fn serve_connection(tcp: TcpStream, peer: SocketAddr, id: u64, config: Arc<ServerConfig>, routes: &TunnelRoutes) {
-    let connection = match ServerConnection::new(config) {
-        Ok(connection) => connection,
-        Err(e) => {
+impl StreamService for TunnelRoutes {
+    /// Reads the tunnel header (the TLS handshake completes on the way) and
+    /// hands the stream to the service it names.
+    fn serve(&self, stream: &mut dyn TimedStream, peer: SocketAddr, id: u64) {
+        if let Err(e) = stream.set_timeouts(Some(HANDSHAKE_TIMEOUT), Some(HANDSHAKE_TIMEOUT)) {
             eprintln!("[tunnel {id}] {peer}: {e}");
             return;
         }
-    };
-    let mut stream = StreamOwned::new(connection, tcp);
-    if let Err(e) = stream.set_timeouts(Some(HANDSHAKE_TIMEOUT), Some(HANDSHAKE_TIMEOUT)) {
-        eprintln!("[tunnel {id}] {peer}: {e}");
-        return;
-    }
-    let mut header = [0u8; HEADER_LEN];
-    if let Err(e) = stream.read_exact(&mut header) {
-        eprintln!("[tunnel {id}] {peer}: no tunnel header: {e}");
-        return;
-    }
-    let port = match parse_header(&header) {
-        Ok(port) => port,
-        Err(e) => {
-            eprintln!("[tunnel {id}] {peer}: {e}");
+        stream.set_deadline(Some(std::time::Instant::now() + HANDSHAKE_TIMEOUT));
+        let mut header = [0u8; HEADER_LEN];
+        if let Err(e) = stream.read_exact(&mut header) {
+            eprintln!("[tunnel {id}] {peer}: no tunnel header: {e}");
             return;
         }
-    };
-    let Some(service) = routes.get(port) else {
-        eprintln!("[tunnel {id}] {peer}: no service on port {port}");
-        return;
-    };
-    service.serve(&mut stream, peer, id);
-    stream.conn.send_close_notify();
-    let _ = stream.conn.complete_io(&mut stream.sock);
+        // The service keeps its own idle limits from here on.
+        stream.set_deadline(None);
+        let port = match parse_header(&header) {
+            Ok(port) => port,
+            Err(e) => {
+                eprintln!("[tunnel {id}] {peer}: {e}");
+                return;
+            }
+        };
+        let Some(service) = self.get(port) else {
+            eprintln!("[tunnel {id}] {peer}: no service on port {port}");
+            return;
+        };
+        service.serve(stream, peer, id);
+    }
 }
 
 /// Accepts TLS connections on `listener` and serves each on its own thread.
@@ -212,33 +215,7 @@ pub fn spawn(
     routes: TunnelRoutes,
     limits: ListenerLimits,
 ) -> thread::JoinHandle<()> {
-    let routes = Arc::new(routes);
-    thread::spawn(move || {
-        for (id, stream) in (1u64..).zip(listener.incoming()) {
-            let tcp = match stream {
-                Ok(tcp) => tcp,
-                Err(e) => {
-                    eprintln!("[tunnel] accept failed: {e}");
-                    continue;
-                }
-            };
-            let Ok(peer) = tcp.peer_addr() else { continue };
-            let Some(slot) = limits.total.claim() else {
-                eprintln!("[tunnel] connection from {peer} refused: limit of {} open connections", limits.total.max());
-                continue;
-            };
-            let Some(address_slot) = limits.per_address.claim(peer.ip()) else {
-                eprintln!("[tunnel] connection from {peer} refused: limit per address");
-                continue;
-            };
-            let config = Arc::clone(&config);
-            let routes = Arc::clone(&routes);
-            thread::spawn(move || {
-                serve_connection(tcp, peer, id, config, &routes);
-                drop((slot, address_slot));
-            });
-        }
-    })
+    spawn_tls_listener("tunnel", listener, config, Arc::new(routes), limits)
 }
 
 #[cfg(test)]

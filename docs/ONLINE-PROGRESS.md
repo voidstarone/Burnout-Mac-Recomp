@@ -41,8 +41,8 @@ Server sequence that works (lobby on 10901):
 | `sele` | `sele` echo + `MORE=0` | |
 | `auth` | `auth` NAME/ADDR/PERSONAS | Argon2id, throttled |
 | `pers` | `pers` PERS/LKEY, then push `+who I=<user id> N=<persona>` | flow state 8 waits for `I` != 0 |
-| `fget TAG=F` | `fget F=` | friends list, empty |
-| `news NAME=8` | command `news`, **code `new8`**, BUDDY_SERVER/BUDDY_PORT | replies match requests by command (0x0087BF30) |
+| `fget TAG=F` | `fget F=name,status,...` | friends list (section Friends below) |
+| `news NAME=8` | command `news`, **code `new8`**, BUDDY_SERVER/BUDDY_PORT, NEWS_URL/NEWS_DATE | replies match requests by command (0x0087BF30); news text: section News below |
 | `usld` / `ussv` | settings text / ok | in memory |
 | `slst LOC=..` | `COUNT=0` | stats views |
 | `rent` | empty | handler 0x006838C0 reads optional `GFIDS` |
@@ -340,3 +340,88 @@ holding a guest critical section is not pre-empted until it leaves the last
 one, for at most 1 ms per hold (`PORT_LOCK_DEFER_US`, 0 restores the old
 behaviour); the Interlocked atomics are no longer reschedule points. Check:
 `PORT_HOOK_VAS=0x0086507C` logs each missed callback.
+
+## Friends menu (2026-12-12, server built, not yet tried in the game)
+
+The PC Friends menu uses the lobby connection, not the DirtySock BuddyApi.
+The BuddyApi is linked in (0x0086F000..0x00874400: uppercase `AUTH`, `PSET`,
+`RGET`, `ROST`, `RADD`, `SEND`, `GINV`, ... on `BUDDY_SERVER`:`BUDDY_PORT`
+from news item 8), but no recorded run ever connected to port 13505, and
+the friends manager (vtable 0x00AA6C78, state machine 0x008083A0) only
+sends lobby requests. All replies are matched by command; code 0 means
+success, the game also knows `miss`, `invp`, `nfnd`, `maut` (0x00A5DE1C..).
+
+| Client sends | Builder | Meaning | Server reply |
+| --- | --- | --- | --- |
+| `fget TAG=F` | 0x008053F0 | the list, after sign-in and on `FLUP=1` | `F=name,status,name,status` (parser 0x008052A0: 100 entries, 19-char names, `atoi` status), then `+fup PRES=` for online friends |
+| `fupd TAG=F ADD=a DELETE=b` | 0x00805470 | add (friend request) / remove | code 0, `miss` for an unknown name, `invp` for oneself or a full list |
+| `fupd TAG=F SET=a,b` | 0x008059A0 | replace the list | same |
+| `fflu TAG=F ACPT= INV= CINV= BLCK= UBLK=` | 0x00805710 (queue 0x0080A680) | accept, game invite (only sent in a game, 0x00800E00), cancel invite, block, unblock | same |
+| `fupr PRES=n JOIN=0/1` | 0x008058F0 | own presence (`PRES=1 JOIN=1` on entering a game) | code 0; passed to friends |
+
+Server push `+fup` (push table 0x00B16B10, handler 0x00805100):
+`FLUP=1` makes the game fetch the list again (state 5 to 1, 0x00808618);
+`PRES=name,n,...` sets a friend's presence (0x0080BF00): `n & ~8` the
+presence, bit 8 "may join". Names not in the list yet are kept until they
+appear.
+
+Status bits in `fget` are copied into the friend record (0x0080BA84). What
+the code shows: neither 1 nor 2 = a real friend (count 0x0080B650); 4 or 8
+= an invite `CINV` can cancel (0x0080B0A0, 0x0080B0E0); 0x10 or 0x20 =
+presence hidden (online count 0x0080B6A0). **Which bit of each pair is
+"mine" and which "theirs" is inferred, not seen**; the server uses 1 =
+request received, 2 = request sent, 4 = invite sent, 8 = invite received,
+0x10 = I blocked, 0x20 = blocked me (`server/src/lobby/friend_messages.rs`,
+module `status`: swap there if the menu shows them the wrong way round).
+
+Server: `server/src/friends.rs` (friendships, requests, blocks, saved to
+`friends.txt` beside the accounts, `--friends FILE`), `lobby/friend_activity.rs`
+(presence and invites, memory only), `lobby/friend_service.rs` (requests,
+pushes through the mailboxes), `lobby/friend_messages.rs` (wire format).
+Adding someone who already asked you makes you friends; a blocked player
+is not told and their requests are dropped. No runtime change was needed.
+
+## News (2026-12-12, served, not yet seen in the game)
+
+Only news item 8 is requested (0x008035A0; callback 0x00803660). The text
+is not in it: `NEWS_URL` names an HTTP page the game fetches with ProtoHttp
+when its news screen opens (UI message 0x127, 0x00661ED2 / 0x00668C10). The
+URL is used as a printf format (picker 0x00802CD0), so no `%`; without it the
+game falls back to a dead EA terms-of-service URL. The page parser
+(0x006674F0) wants `%}` before the text and stops at `%{`; it skips a UTF-8
+BOM and leading newlines and passes the rest as the UI event `NEWS_TEXT`.
+`NEWS_DATE` >= `LAST` (from `pers`, default 1) marks the news as new.
+
+The server sends `NEWS_URL=http://<public address>:17552/news` and
+`NEWS_DATE=<server start, Unix seconds>`; the QoS HTTP service answers
+`GET /news` with `%}communism will win%{` (`--news TEXT` to change it,
+`server/src/news.rs`). Through the TLS tunnel the runtime carries port 17552
+like the QoS requests. The "Welcome to Paradise" popup after sign-in is
+probably this news screen (text in LANGUAGE/0001.BUNDLE), not confirmed.
+
+## Website and "friend started playing" notifications (2026-12-13, built, not deployed)
+
+`serve --web-origin https://HOST` (with `--tls-cert`) adds the website (`server/src/web/`) on
+443 and the HTTP redirect / ACME webroot on 80, in the same process as the lobby: sign up, log
+in, change password, friends (through `FriendService`, the same store and mailboxes as the game,
+so changes reach a signed-in game at once), notification settings. `FriendService::sign_on`
+(called at `pers`) tells a `PresenceObserver`; `push::FriendNotifier` debounces (5 minutes) and
+queues Web Push messages for friends who see the player's presence and have notifications on;
+a worker thread sends them (`web-push-native` for RFC 8291 encryption, own ES256 VAPID JWT,
+`ureq`). Deployment and the security measures: ONLINE-SERVER.md, "Website".
+
+Tested: unit tests (sign-up, log-in look-alike failures and throttling, CSRF/origin refusals,
+session rotation, friends shared with the lobby, password change ending other sessions and
+game tokens, push encryption decrypted with the RFC 8291 test key, 404/410 removal, debounce),
+fuzzing (`web_http`, `web_form`), and a live run on the LAN address with curl (41 checks) plus
+a mock push service that decrypted both the test message and the "Alpha is playing" message
+sent when `paradise-bot` signed Alpha in through the TLS tunnel; the reconnect sent none.
+Not yet tried: a real browser's push service (FCM/Mozilla/Apple) and an iPhone home-screen app.
+
+After an independent security review: connection deadlines on every socket read and write
+(`serving::DeadlineStream`; a byte-at-a-time TLS client was held open for hours before, now cut
+at 10 s in the handshake and 20 s per request, checked live), port 80 with its own connection
+limits, push subscriptions ended with the sessions, secret blocks (shadow requests), a login
+guard no stranger can use to lock a player out (`login_guard.rs`, shared with the game), atomic
+sign-up places, a change budget per player, one spelling per push endpoint, private addresses
+refused after DNS, a 3 s connect timeout for push services, no unknown typed names in the log.

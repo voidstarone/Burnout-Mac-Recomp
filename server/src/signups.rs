@@ -62,12 +62,69 @@ impl SignupLimit {
             && counts.per_address.get(&address).map_or(0, VecDeque::len) < self.policy.per_address
     }
 
+    /// Checks and takes a place for one sign-up from `address` in one step,
+    /// so parallel sign-ups cannot all pass the check before any is counted.
+    /// The place is given back unless [`SignupSlot::keep`] is called.
+    pub fn reserve(&self, address: IpAddr) -> Option<SignupSlot<'_>> {
+        let now = self.clock.now();
+        let mut counts = self.counts.lock().unwrap_or_else(|e| e.into_inner());
+        let window = self.policy.window;
+        expire(&mut counts.total, now, window);
+        counts.per_address.retain(|_, times| {
+            expire(times, now, window);
+            !times.is_empty()
+        });
+        let used = counts.per_address.get(&address).map_or(0, VecDeque::len);
+        if counts.total.len() >= self.policy.total || used >= self.policy.per_address {
+            return None;
+        }
+        counts.total.push_back(now);
+        counts.per_address.entry(address).or_default().push_back(now);
+        Some(SignupSlot { limit: self, address, at: now, kept: false })
+    }
+
+    fn release(&self, address: IpAddr, at: Instant) {
+        let mut counts = self.counts.lock().unwrap_or_else(|e| e.into_inner());
+        let forget = |times: &mut VecDeque<Instant>| {
+            if let Some(index) = times.iter().rposition(|&t| t == at) {
+                times.remove(index);
+            }
+        };
+        forget(&mut counts.total);
+        if let Some(times) = counts.per_address.get_mut(&address) {
+            forget(times);
+        }
+    }
+
     /// Counts an account `address` created.
     pub fn record(&self, address: IpAddr) {
         let now = self.clock.now();
         let mut counts = self.counts.lock().unwrap_or_else(|e| e.into_inner());
         counts.total.push_back(now);
         counts.per_address.entry(address).or_default().push_back(now);
+    }
+}
+
+/// A sign-up's place within the limit, held while the account is created.
+pub struct SignupSlot<'a> {
+    limit: &'a SignupLimit,
+    address: IpAddr,
+    at: Instant,
+    kept: bool,
+}
+
+impl SignupSlot<'_> {
+    /// The account was created: the place stays used.
+    pub fn keep(mut self) {
+        self.kept = true;
+    }
+}
+
+impl Drop for SignupSlot<'_> {
+    fn drop(&mut self) {
+        if !self.kept {
+            self.limit.release(self.address, self.at);
+        }
     }
 }
 
@@ -106,5 +163,20 @@ mod tests {
         *clock.0.lock().unwrap() += Duration::from_secs(60);
         assert!(limit.allows(address(1)), "window passed");
         assert!(limit.counts.lock().unwrap().per_address.is_empty(), "old entries dropped");
+    }
+
+    #[test]
+    fn reservations_count_at_once_and_unkept_ones_are_returned() {
+        let clock = TestClock(Arc::new(Mutex::new(Instant::now())));
+        let policy = SignupPolicy { window: Duration::from_secs(60), per_address: 2, total: 10 };
+        let limit = SignupLimit::new(policy, clock);
+        let first = limit.reserve(address(1)).unwrap();
+        let second = limit.reserve(address(1)).unwrap();
+        assert!(limit.reserve(address(1)).is_none(), "held places count");
+        drop(second);
+        first.keep();
+        let third = limit.reserve(address(1)).expect("the unkept place came back");
+        third.keep();
+        assert!(limit.reserve(address(1)).is_none());
     }
 }

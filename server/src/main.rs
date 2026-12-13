@@ -6,7 +6,9 @@
 //! Commands:
 //! - `capture`: record every byte on the given ports, answer nothing;
 //! - `serve`: run the server: redirector, lobby, QoS and the game-traffic
-//!   relay. Accounts are kept in `--accounts FILE`. Two transports:
+//!   relay. Accounts are kept in `--accounts FILE`, friends lists in
+//!   `--friends FILE` (beside the accounts by default). `--news TEXT` is the
+//!   news the game shows after sign-in. Two transports:
 //!   - local development (default): plain TCP on each service's own port,
 //!     every packet printed (password fields never). Clients must name a
 //!     loopback or private-network address (docs/ONLINE-SECURITY.md, rule 2).
@@ -15,6 +17,12 @@
 //!     packet contents (rule 13). `--public-address` is the address players
 //!     reach, handed out in `@dir`, QoS and game lists, when the server binds
 //!     0.0.0.0 or sits behind NAT. Deployment: docs/ONLINE-SERVER.md.
+//! - `serve --web-origin https://HOST` (with `--tls-cert`): also the website
+//!   (crate::web) on `--web-port` (443) with the same TLS certificate, and
+//!   plain HTTP on `--web-redirect-port` (80, `0` for none), which redirects
+//!   to HTTPS and answers ACME HTTP-01 challenges from `--acme-webroot`.
+//!   Friends who turned notifications on get a Web Push message when a
+//!   friend signs in (crate::push); the VAPID key is made on first start.
 //! - `add-account NAME`: create an account in `--accounts FILE`, with the
 //!   password read from the first line of standard input (never from the
 //!   command line, where other users and shell history could see it). Stop
@@ -25,30 +33,42 @@
 #![forbid(unsafe_code)]
 
 use paradise_server::accounts::{AccountName, AccountStore, MemoryAccounts};
-use paradise_server::clock::{SystemWallClock, WallClock};
-use paradise_server::login_tokens::{LoginTokenStore, MemoryLoginTokens};
-use paradise_server::lobby::password::Password;
 use paradise_server::capture;
+use paradise_server::clock::{SystemWallClock, WallClock};
+use paradise_server::friends::MemoryFriends;
 use paradise_server::hexdump::hexdump;
 use paradise_server::lobby::connection::{Closed, Direction};
-use paradise_server::lobby::service::{LobbyLog, LobbyStreamService};
-use paradise_server::signups::{SignupLimit, SignupPolicy};
-use paradise_server::serving::{spawn_plain_listener, ListenerLimits, StreamService, TimedStream};
-use paradise_server::tunnel::{self, ReloadingCertificate, TunnelRoutes};
-use paradise_server::qos::net::QosHttpService;
 use paradise_server::lobby::fields::{FieldLimits, Fields};
-use paradise_server::lobby::packet::Tag;
-use paradise_server::lobby::packet::Packet;
-use paradise_server::lobby::redirector::{LobbyTarget, Redirector};
-use paradise_server::lobby::messages::BuddyTarget;
+use paradise_server::lobby::friend_activity::FriendActivity;
+use paradise_server::lobby::friend_service::FriendService;
 use paradise_server::lobby::game_messages::ServerSeat;
+use paradise_server::lobby::messages::BuddyTarget;
+use paradise_server::lobby::packet::Packet;
+use paradise_server::lobby::packet::Tag;
+use paradise_server::lobby::password::Password;
+use paradise_server::lobby::redirector::{LobbyTarget, Redirector};
+use paradise_server::lobby::service::{LobbyLog, LobbyStreamService};
 use paradise_server::lobby::session::{LobbyServices, LobbySession};
+use paradise_server::login_tokens::{LoginTokenStore, MemoryLoginTokens};
+use paradise_server::news::{News, NewsLink};
+use paradise_server::push::sender::{PushSender, UreqTransport};
+use paradise_server::push::subscriptions::{EndpointPolicy, MemoryPushStore, PushStore};
+use paradise_server::push::vapid::VapidKey;
+use paradise_server::push::FriendNotifier;
 use paradise_server::qos::net as qos_net;
+use paradise_server::qos::net::QosHttpService;
 use paradise_server::qos::service::{QosPorts, QosService};
-use paradise_server::throttle::{LoginThrottle, SystemClock, ThrottlePolicy};
-use std::net::UdpSocket;
 use paradise_server::random::OsEntropy;
 use paradise_server::relay::{Relay, RelayLimits};
+use paradise_server::serving::spawn_tls_listener;
+use paradise_server::serving::{spawn_plain_listener, ListenerLimits, StreamService, TimedStream};
+use paradise_server::signups::{SignupLimit, SignupPolicy};
+use paradise_server::login_guard::LoginGuard;
+use paradise_server::throttle::{LoginThrottle, SystemClock, ThrottlePolicy};
+use paradise_server::tunnel::{self, ReloadingCertificate, TunnelRoutes};
+use paradise_server::web::server::{RedirectService, WebService};
+use paradise_server::web::site::{PushFeature, Site, SiteServices, MAX_SESSIONS_PER_USER, SESSION_LIFETIME_SECS};
+use std::net::UdpSocket;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -57,8 +77,12 @@ use std::sync::{Arc, Mutex};
 const USAGE: &str = "usage:
   paradise-server capture [--tcp PORT]... [--udp PORT]... [--bind ADDR] [--out DIR]
   paradise-server serve [--bind ADDR] [--public-address ADDR] [--redirector-port PORT] [--lobby-port PORT]
-                        [--accounts FILE] [--login-tokens FILE] [--captures DIR] [--relay-dump DIR]
-                        [--tls-cert CHAIN.pem --tls-key KEY.pem [--tls-port PORT]]
+                        [--accounts FILE] [--login-tokens FILE] [--friends FILE] [--news TEXT]
+                        [--captures DIR] [--relay-dump DIR]
+                        [--tls-cert CHAIN.pem --tls-key KEY.pem [--tls-port PORT]
+                         [--web-origin https://HOST[:PORT] [--web-port PORT] [--web-redirect-port PORT]
+                          [--acme-webroot DIR] [--web-sessions FILE] [--push-subscriptions FILE]
+                          [--vapid-key FILE] [--push-test-endpoint URL-PREFIX]]]
   paradise-server add-account NAME [--accounts FILE]   (password on standard input)";
 
 /// Port the game's redirector host name is contacted on.
@@ -81,8 +105,23 @@ const SERVER_SEAT_USER_ID: u32 = 0x7fff_0000;
 const DEFAULT_ACCOUNTS: &str = "accounts.txt";
 /// Login token file used when `--login-tokens` is not given, beside the accounts.
 const DEFAULT_LOGIN_TOKENS: &str = "login-tokens.txt";
+/// Friends file used when `--friends` is not given, beside the accounts.
+const DEFAULT_FRIENDS: &str = "friends.txt";
+/// The news shown after sign-in unless `--news` says otherwise.
+const DEFAULT_NEWS: &str = "communism will win";
 /// The public TLS port: the port of EA's own (SSL) redirector.
 const DEFAULT_TLS_PORT: u16 = 21841;
+/// The website's HTTPS and HTTP ports.
+const DEFAULT_WEB_PORT: u16 = 443;
+const DEFAULT_WEB_REDIRECT_PORT: u16 = 80;
+/// Files of the website, beside the accounts unless given.
+const DEFAULT_WEB_SESSIONS: &str = "web-sessions.txt";
+const DEFAULT_PUSH_SUBSCRIPTIONS: &str = "push-subscriptions.txt";
+const DEFAULT_VAPID_KEY: &str = "vapid-key.txt";
+const DEFAULT_ACME_WEBROOT: &str = "acme";
+/// Open website connections, in all and per address.
+const MAX_WEB_CONNECTIONS: usize = 512;
+const MAX_WEB_CONNECTIONS_PER_ADDRESS: usize = 16;
 
 struct CaptureArgs {
     tcp: Vec<u16>,
@@ -99,6 +138,10 @@ struct ServeArgs {
     /// "Remember me" login tokens (hashes only); next to the accounts file
     /// unless given.
     login_tokens: Option<PathBuf>,
+    /// Friends lists; next to the accounts file unless given.
+    friends: Option<PathBuf>,
+    /// The news text.
+    news: String,
     /// Where the buddy-port recordings go.
     captures: PathBuf,
     /// Where to record relayed game traffic; off when `None`.
@@ -107,6 +150,20 @@ struct ServeArgs {
     public_address: Option<Ipv4Addr>,
     /// Public transport; `None` serves plain TCP for local development.
     tls: Option<TlsArgs>,
+    /// The website; needs `tls`.
+    web: Option<WebArgs>,
+}
+
+struct WebArgs {
+    origin: String,
+    port: u16,
+    /// 0: no plain HTTP port.
+    redirect_port: u16,
+    acme_webroot: Option<PathBuf>,
+    sessions: Option<PathBuf>,
+    push_subscriptions: Option<PathBuf>,
+    vapid_key: Option<PathBuf>,
+    push_test_endpoint: Option<String>,
 }
 
 struct TlsArgs {
@@ -173,12 +230,25 @@ fn parse_serve_args(args: impl Iterator<Item = String>) -> Result<ServeArgs, Str
         lobby_port: DEFAULT_LOBBY_PORT,
         accounts: PathBuf::from(DEFAULT_ACCOUNTS),
         login_tokens: None,
+        friends: None,
+        news: DEFAULT_NEWS.to_owned(),
         captures: PathBuf::from("captures"),
         relay_dump: None,
         public_address: None,
         tls: None,
+        web: None,
     };
     let (mut tls_cert, mut tls_key, mut tls_port) = (None, None, DEFAULT_TLS_PORT);
+    let mut web = WebArgs {
+        origin: String::new(),
+        port: DEFAULT_WEB_PORT,
+        redirect_port: DEFAULT_WEB_REDIRECT_PORT,
+        acme_webroot: None,
+        sessions: None,
+        push_subscriptions: None,
+        vapid_key: None,
+        push_test_endpoint: None,
+    };
     parse_flags(args, |flag, value| {
         match flag {
             "--bind" => parsed.bind = parse("IPv4 address", value)?,
@@ -186,12 +256,22 @@ fn parse_serve_args(args: impl Iterator<Item = String>) -> Result<ServeArgs, Str
             "--lobby-port" => parsed.lobby_port = parse("port", value)?,
             "--accounts" => parsed.accounts = PathBuf::from(value),
             "--login-tokens" => parsed.login_tokens = Some(PathBuf::from(value)),
+            "--friends" => parsed.friends = Some(PathBuf::from(value)),
+            "--news" => parsed.news = value.to_owned(),
             "--captures" => parsed.captures = PathBuf::from(value),
             "--relay-dump" => parsed.relay_dump = Some(PathBuf::from(value)),
             "--public-address" => parsed.public_address = Some(parse("IPv4 address", value)?),
             "--tls-cert" => tls_cert = Some(PathBuf::from(value)),
             "--tls-key" => tls_key = Some(PathBuf::from(value)),
             "--tls-port" => tls_port = parse("port", value)?,
+            "--web-origin" => web.origin = value.to_owned(),
+            "--web-port" => web.port = parse("port", value)?,
+            "--web-redirect-port" => web.redirect_port = parse("port", value)?,
+            "--acme-webroot" => web.acme_webroot = Some(PathBuf::from(value)),
+            "--web-sessions" => web.sessions = Some(PathBuf::from(value)),
+            "--push-subscriptions" => web.push_subscriptions = Some(PathBuf::from(value)),
+            "--vapid-key" => web.vapid_key = Some(PathBuf::from(value)),
+            "--push-test-endpoint" => web.push_test_endpoint = Some(value.to_owned()),
             _ => return Err(format!("unknown option '{flag}'")),
         }
         Ok(())
@@ -201,6 +281,18 @@ fn parse_serve_args(args: impl Iterator<Item = String>) -> Result<ServeArgs, Str
         (None, None) => None,
         _ => return Err("--tls-cert and --tls-key go together".into()),
     };
+    if !web.origin.is_empty() {
+        if parsed.tls.is_none() {
+            return Err("--web-origin needs --tls-cert and --tls-key: the website is served over HTTPS only".into());
+        }
+        if web.push_test_endpoint.as_deref().is_some_and(|prefix| !prefix.ends_with('/')) {
+            return Err("--push-test-endpoint must end with '/'".into());
+        }
+        parsed.web = Some(web);
+    } else if web.push_test_endpoint.is_some() || web.sessions.is_some() {
+        return Err("website options need --web-origin".into());
+    }
+    News::new(&parsed.news).map_err(|e| format!("--news: {e}"))?;
     if parsed.public_address().is_unspecified() {
         return Err("give --public-address: with --bind 0.0.0.0 the server does not know the address clients reach".into());
     }
@@ -357,6 +449,10 @@ fn run_serve(args: ServeArgs) -> std::io::Result<()> {
     let tokens = MemoryLoginTokens::open(OsEntropy, &tokens_path, wall_clock.unix_seconds()).map_err(std::io::Error::other)?;
     println!("{} login tokens loaded from {}", tokens.len(), tokens_path.display());
     let login_tokens: Arc<dyn LoginTokenStore> = Arc::new(tokens);
+    let friends_path = args.friends.clone().unwrap_or_else(|| args.accounts.with_file_name(DEFAULT_FRIENDS));
+    let friend_store = MemoryFriends::open(&friends_path).map_err(std::io::Error::other)?;
+    println!("{} friend relations loaded from {}", friend_store.len(), friends_path.display());
+    let news = News::new(&args.news).map_err(std::io::Error::other)?;
     let qos = Arc::new(QosService::new(
         QosPorts { address: public, probe: QOS_PROBE_PORT, firewall: QOS_FIREWALL_PORTS },
         OsEntropy,
@@ -376,7 +472,8 @@ fn run_serve(args: ServeArgs) -> std::io::Result<()> {
         qos_net::spawn_firewall_listener(firewall_one, Arc::clone(&qos)),
         qos_net::spawn_firewall_listener(firewall_two, Arc::clone(&qos)),
     ];
-    let qos_http: Arc<dyn StreamService> = Arc::new(QosHttpService::new(qos, qos_log, args.tls.is_none()));
+    let qos_http: Arc<dyn StreamService> =
+        Arc::new(QosHttpService::new(qos, qos_log, args.tls.is_none()).with_news(news));
     let games = Arc::new(paradise_server::games::GameDirectory::default());
     let relay = Arc::new(Relay::new(Arc::clone(&games), RelayLimits::default()));
     let relay_socket = UdpSocket::bind((args.bind, RELAY_PORT))?;
@@ -398,17 +495,64 @@ fn run_serve(args: ServeArgs) -> std::io::Result<()> {
             println!("[relay] {line}");
         }),
     ));
+    let mailboxes = Arc::new(paradise_server::lobby::mailboxes::Mailboxes::default());
+    let mut friends = FriendService::new(
+        Arc::clone(&accounts),
+        Arc::new(friend_store),
+        Arc::new(FriendActivity::default()),
+        Arc::clone(&mailboxes),
+    );
+    let logins = Arc::new(LoginGuard::standard(SystemClock));
+    let signups = Arc::new(SignupLimit::new(SignupPolicy::default(), SystemClock));
+    let push = match &args.web {
+        Some(web) => {
+            let push = start_push(&args, web, Arc::clone(&wall_clock), Arc::clone(&console))?;
+            friends = friends.with_observer(push.notifier.clone());
+            Some(push)
+        }
+        None => None,
+    };
+    let site = match (&args.web, push) {
+        (Some(web), push) => {
+            let sessions_path =
+                web.sessions.clone().unwrap_or_else(|| args.accounts.with_file_name(DEFAULT_WEB_SESSIONS));
+            let sessions = MemoryLoginTokens::open(OsEntropy, &sessions_path, wall_clock.unix_seconds())
+                .map_err(std::io::Error::other)?
+                .with_limits(SESSION_LIFETIME_SECS, MAX_SESSIONS_PER_USER);
+            println!("{} web sessions loaded from {}", sessions.len(), sessions_path.display());
+            let services = SiteServices {
+                accounts: Arc::clone(&accounts),
+                friends: friends.clone(),
+                logins: Arc::clone(&logins),
+                signups: Arc::clone(&signups),
+                probes: LoginThrottle::new(
+                    ThrottlePolicy { free_failures: 10, ..ThrottlePolicy::default() },
+                    SystemClock,
+                ),
+                sessions: Arc::new(sessions),
+                game_tokens: Arc::clone(&login_tokens),
+                wall_clock: Arc::clone(&wall_clock),
+                push,
+            };
+            Some(Arc::new(Site::new(&web.origin, services, Box::new(OsEntropy)).map_err(std::io::Error::other)?))
+        }
+        (None, _) => None,
+    };
+    let started = wall_clock.unix_seconds();
     let services = LobbyServices {
         accounts,
-        logins: Arc::new(LoginThrottle::new(ThrottlePolicy::default(), SystemClock)),
-        signups: Arc::new(SignupLimit::new(SignupPolicy::default(), SystemClock)),
+        logins,
+        signups,
         login_tokens,
         wall_clock,
         buddy: BuddyTarget { address: public, port: BUDDY_PORT },
+        // Dated by the server's start: the news counts as new (see NEWS_DATE).
+        news: Some(NewsLink::new(public, QOS_HTTP_PORT, started)),
+        friends,
         settings: Arc::new(paradise_server::settings::MemorySettings::default()),
         games,
         relay,
-        mailboxes: Arc::new(paradise_server::lobby::mailboxes::Mailboxes::default()),
+        mailboxes,
         server_seat: ServerSeat { user_id: SERVER_SEAT_USER_ID, address: public },
     };
     let lobby_log: Arc<dyn LobbyLog> = match args.tls {
@@ -436,7 +580,41 @@ fn run_serve(args: ServeArgs) -> std::io::Result<()> {
                 .add(BUDDY_PORT, Arc::new(NotServed("buddy")));
             let listener = TcpListener::bind((args.bind, tls.port))?;
             println!("TLS tunnel listening tcp/{}:{} (redirector, lobby, qos http)", args.bind, tls.port);
-            workers.push(tunnel::spawn(listener, tunnel::server_config(Arc::new(certificate)), routes, listener_limits()));
+            let certificate = Arc::new(certificate);
+            workers.push(tunnel::spawn(
+                listener,
+                tunnel::server_config(Arc::clone(&certificate)),
+                routes,
+                listener_limits(),
+            ));
+            if let (Some(web), Some(site)) = (&args.web, site) {
+                let limits = ListenerLimits::new(MAX_WEB_CONNECTIONS, MAX_WEB_CONNECTIONS_PER_ADDRESS);
+                let listener = TcpListener::bind((args.bind, web.port))?;
+                println!("website {} listening tcp/{}:{} (HTTPS)", site.origin(), args.bind, web.port);
+                let service: Arc<dyn StreamService> = Arc::new(WebService::new(Arc::clone(&site)));
+                workers.push(spawn_tls_listener(
+                    "web",
+                    listener,
+                    tunnel::web_server_config(certificate),
+                    service,
+                    limits.clone(),
+                ));
+                if web.redirect_port != 0 {
+                    let webroot =
+                        web.acme_webroot.clone().unwrap_or_else(|| args.accounts.with_file_name(DEFAULT_ACME_WEBROOT));
+                    let listener = TcpListener::bind((args.bind, web.redirect_port))?;
+                    println!(
+                        "website redirect listening tcp/{}:{} (HTTP to HTTPS, ACME challenges from {})",
+                        args.bind,
+                        web.redirect_port,
+                        webroot.display()
+                    );
+                    let service: Arc<dyn StreamService> = Arc::new(RedirectService::new(site.origin(), Some(webroot)));
+                    // Its own limits: port 80 must not use up the website's slots.
+                    let redirect_limits = ListenerLimits::new(MAX_WEB_CONNECTIONS, MAX_WEB_CONNECTIONS_PER_ADDRESS);
+                    workers.push(spawn_plain_listener("http", listener, service, redirect_limits));
+                }
+            }
         }
         None => {
             let plain = [
@@ -457,6 +635,43 @@ fn run_serve(args: ServeArgs) -> std::io::Result<()> {
         let _ = worker.join();
     }
     Ok(())
+}
+
+/// Web Push: the subscription store, the VAPID key (made on first start)
+/// and the notifier with its sending thread.
+fn start_push(
+    args: &ServeArgs,
+    web: &WebArgs,
+    wall_clock: Arc<dyn WallClock>,
+    console: Arc<Mutex<()>>,
+) -> std::io::Result<PushFeature> {
+    let store_path =
+        web.push_subscriptions.clone().unwrap_or_else(|| args.accounts.with_file_name(DEFAULT_PUSH_SUBSCRIPTIONS));
+    let store = MemoryPushStore::open(&store_path).map_err(std::io::Error::other)?;
+    println!("{} push subscriptions loaded from {}", store.len(), store_path.display());
+    let store: Arc<dyn PushStore> = Arc::new(store);
+    let key_path = web.vapid_key.clone().unwrap_or_else(|| args.accounts.with_file_name(DEFAULT_VAPID_KEY));
+    let existed = key_path.exists();
+    let vapid = Arc::new(VapidKey::load_or_create(&key_path, &mut OsEntropy).map_err(std::io::Error::other)?);
+    println!("VAPID key {} {}", if existed { "loaded from" } else { "created in" }, key_path.display());
+    let mut policy = EndpointPolicy::public();
+    if let Some(prefix) = &web.push_test_endpoint {
+        eprintln!("paradise-server: warning: push messages may also go to {prefix} (testing only)");
+        policy = policy.with_test_prefix(prefix);
+    }
+    let sender = PushSender::new(
+        Arc::clone(&vapid),
+        web.origin.clone(),
+        policy.clone(),
+        Box::new(if web.push_test_endpoint.is_some() { UreqTransport::allowing_private() } else { UreqTransport::public_only() }),
+        wall_clock,
+    );
+    let log: paradise_server::push::PushLog = Arc::new(move |line: &str| {
+        let _guard = console.lock().unwrap_or_else(|e| e.into_inner());
+        println!("[push] {line}");
+    });
+    let (notifier, _worker) = FriendNotifier::spawn(Arc::clone(&store), sender, SystemClock, log);
+    Ok(PushFeature { store, notifier, public_key: vapid.public_key().to_owned(), policy })
 }
 
 fn main() -> ExitCode {

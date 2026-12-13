@@ -6,10 +6,12 @@
 use libfuzzer_sys::fuzz_target;
 use paradise_server::lobby::connection::{serve, ConnectionLimits, Direction};
 use paradise_server::lobby::fields::FieldLimits;
-use paradise_server::lobby::messages::{BuddyTarget, ACCT, AUTH, FGET, NEWS, PERS, SELE, SKEY};
+use paradise_server::lobby::friend_messages::{FFLU, FUP, FUPD};
+use paradise_server::lobby::messages::{BuddyTarget, ACCT, AUTH, FGET, FUPR, NEWS, PERS, SELE, SKEY};
 use paradise_server::accounts::MemoryAccounts;
 use paradise_server::lobby::session::{LobbyServices, LobbySession};
-use paradise_server::throttle::{LoginThrottle, SystemClock, ThrottlePolicy};
+use paradise_server::login_guard::LoginGuard;
+use paradise_server::throttle::SystemClock;
 use std::sync::Arc;
 use paradise_server::random::FixedEntropy;
 use std::io::{self, Cursor, Read, Write};
@@ -35,19 +37,29 @@ impl Write for Stream {
 }
 
 fuzz_target!(|data: &[u8]| {
+    let accounts: Arc<dyn paradise_server::accounts::AccountStore> = Arc::new(MemoryAccounts::new(FixedEntropy(4)));
+    let mailboxes = Arc::new(paradise_server::lobby::mailboxes::Mailboxes::default());
+    let friends = paradise_server::lobby::friend_service::FriendService::new(
+        accounts.clone(),
+        Arc::new(paradise_server::friends::MemoryFriends::default()),
+        Arc::new(paradise_server::lobby::friend_activity::FriendActivity::default()),
+        mailboxes.clone(),
+    );
     let mut session = LobbySession::new(
         FixedEntropy(3),
         FieldLimits::default(),
         LobbyServices {
-            accounts: Arc::new(MemoryAccounts::new(FixedEntropy(4))),
-            logins: Arc::new(LoginThrottle::new(ThrottlePolicy::default(), SystemClock)),
+            accounts,
+            news: None,
+            friends,
+            logins: Arc::new(LoginGuard::standard(SystemClock)),
             signups: Arc::new(paradise_server::signups::SignupLimit::new(Default::default(), SystemClock)),
             login_tokens: Arc::new(paradise_server::login_tokens::MemoryLoginTokens::new(FixedEntropy(5))),
             wall_clock: Arc::new(paradise_server::clock::SystemWallClock),
             buddy: BuddyTarget { address: std::net::Ipv4Addr::LOCALHOST, port: 13505 },
             settings: Arc::new(paradise_server::settings::MemorySettings::default()),
             games: Arc::new(paradise_server::games::GameDirectory::default()),
-            mailboxes: Arc::new(paradise_server::lobby::mailboxes::Mailboxes::default()),
+            mailboxes,
             relay: Arc::new(paradise_server::relay::Relay::new(Default::default(), Default::default())),
             server_seat: paradise_server::lobby::game_messages::ServerSeat {
                 user_id: 0x7fff_0000,
@@ -65,7 +77,7 @@ fuzz_target!(|data: &[u8]| {
         match packet.command {
             SKEY => skey += 1,
             NEWS => news += 1,
-            SELE | ACCT | AUTH | PERS | FGET => assert_eq!(news, 1, "answered before the handshake"),
+            SELE | ACCT | AUTH | PERS | FGET | FUPR | FUPD | FFLU | FUP => assert_eq!(news, 1, "answered before the handshake"),
             other => panic!("unexpected reply {other}"),
         }
     });

@@ -11,7 +11,9 @@ services:
     # rewrite.
     network_mode: host
     volumes:
-      # accounts.txt, login-tokens.txt and tls/ (written by the certbot hook).
+      # accounts.txt, login-tokens.txt, friends.txt, push-subscriptions.txt,
+      # web-sessions.txt, vapid-key.txt (made on first start; keep it),
+      # tls/ (written by the certbot hook) and acme/ (certbot's webroot).
       - ${DATA_DIR:-/srv/paradise}:/data
     command:
       - serve
@@ -25,6 +27,15 @@ services:
       - /data/tls/fullchain.pem
       - --tls-key
       - /data/tls/privkey.pem
+      # The website (sign-up, friends, notifications) on the same certificate.
+      - --web-origin
+      - https://${DOMAIN:?set DOMAIN in .env}
+      - --web-port
+      - ${WEB_PORT:-443}
+      - --web-redirect-port
+      - ${WEB_REDIRECT_PORT:-80}
+      - --acme-webroot
+      - /data/acme
     read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]

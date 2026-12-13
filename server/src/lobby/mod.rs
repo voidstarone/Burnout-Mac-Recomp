@@ -5,6 +5,8 @@
 //! - [`fields`]: the `KEY=value` body most packets carry;
 //! - [`messages`]: typed requests and replies;
 //! - [`game_messages`]: the game-session requests (quick match and its kin);
+//! - [`friend_messages`], [`friend_service`], [`friend_activity`]: the friends
+//!   list, presence and game invites;
 //! - [`password`]: the game's `PASS=~...` encoding;
 //! - [`mailboxes`]: pushes from one player's session to another's connection;
 //! - [`connection`]: one TCP connection driven by a [`connection::Responder`];
@@ -14,6 +16,9 @@
 
 pub mod connection;
 pub mod fields;
+pub mod friend_activity;
+pub mod friend_messages;
+pub mod friend_service;
 pub mod game_messages;
 pub mod mailboxes;
 pub mod messages;

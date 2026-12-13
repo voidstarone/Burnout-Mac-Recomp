@@ -1,9 +1,13 @@
 //! The little HTTP the game's QoS client speaks: one `GET` per connection,
 //! answered with a small XML document, then the connection is closed.
 //!
+//! The same service serves the news page (crate::news), fetched by the
+//! game's ProtoHttp client.
+//!
 //! Strict on purpose (docs/ONLINE-SECURITY.md, rules 2 and 3): the request
-//! head has a size limit, only `GET` of the three QoS paths is accepted, and
-//! the query may hold only known keys, each once, with a short value.
+//! head has a size limit, only `GET` of the three QoS paths and the news page
+//! is accepted, and the query may hold only known keys, each once, with a
+//! short value.
 
 use std::fmt;
 
@@ -23,6 +27,8 @@ pub enum QosPath {
     Firewall,
     /// `/qos/firetype`: the firewall test's result.
     Firetype,
+    /// [`crate::news::NEWS_PATH`]: the news text, wrapped for the game.
+    News,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -100,6 +106,7 @@ pub fn parse_request(received: &[u8]) -> Result<QosHttpRequest, HttpError> {
         "/qos/qos" => QosPath::Qos,
         "/qos/firewall" => QosPath::Firewall,
         "/qos/firetype" => QosPath::Firetype,
+        crate::news::NEWS_PATH => QosPath::News,
         _ => return Err(HttpError::NotFound),
     };
     Ok(QosHttpRequest { path, query: parse_query(query)? })
@@ -119,8 +126,7 @@ fn parse_query(query: &str) -> Result<Vec<(&'static str, String)>, HttpError> {
         if pairs.iter().any(|(k, _)| k == key) {
             return Err(HttpError::Malformed("repeated query key"));
         }
-        if value.len() > MAX_VALUE_LEN || !value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
-        {
+        if value.len() > MAX_VALUE_LEN || !value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-') {
             return Err(HttpError::Malformed("query value"));
         }
         pairs.push((key, value.to_owned()));
@@ -132,6 +138,15 @@ fn parse_query(query: &str) -> Result<Vec<(&'static str, String)>, HttpError> {
 pub fn xml_response(body: &str) -> Vec<u8> {
     format!(
         "HTTP/1.1 200 OK\r\nContent-Type: text/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .into_bytes()
+}
+
+/// A complete response: status 200, a UTF-8 text body, connection closed after it.
+pub fn text_response(body: &str) -> Vec<u8> {
+    format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     )
     .into_bytes()
@@ -157,6 +172,9 @@ mod tests {
         assert_eq!(request.path, QosPath::Firetype);
         assert_eq!((request.number("frid"), request.get("fiip")), (Some(7), Some("192.168.1.2")));
         assert_eq!(parse_request(b"GET /qos/qos?vers=1&qtyp=2 HTTP/1.0\r\n\r\n").unwrap().path, QosPath::Qos);
+        let news = b"GET /news HTTP/1.1\r\nHost: 10.0.0.2:17552\r\nAccept: */*\r\nUser-Agent: ProtoHttp 1.0/DS 6.4.0.0 (PC)\r\n\r\n";
+        assert_eq!(parse_request(news).unwrap().path, QosPath::News);
+        assert!(matches!(parse_request(b"GET /news?x=1 HTTP/1.1\r\n\r\n"), Err(HttpError::Malformed(_))));
     }
 
     #[test]
@@ -181,5 +199,7 @@ mod tests {
         let response = String::from_utf8(xml_response("<qos></qos>")).unwrap();
         assert!(response.starts_with("HTTP/1.1 200 OK\r\n") && response.contains("Content-Length: 11\r\n"));
         assert!(response.ends_with("\r\n\r\n<qos></qos>"));
+        let page = String::from_utf8(text_response("%}é%{")).unwrap();
+        assert!(page.contains("Content-Length: 6\r\n") && page.ends_with("\r\n\r\n%}é%{"), "length in bytes");
     }
 }

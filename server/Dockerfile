@@ -13,6 +13,7 @@ COPY --from=build /src/target/release/paradise-server /usr/local/bin/paradise-se
 USER paradise
 WORKDIR /data
 VOLUME /data
-# TLS tunnel (redirector, lobby, QoS HTTP); QoS probes; firewall test; relay.
-EXPOSE 21841/tcp 17553/udp 17554/udp 17555/udp 17560/udp
+# TLS tunnel (redirector, lobby, QoS HTTP); website (HTTPS, and HTTP for the
+# redirect and ACME challenges); QoS probes; firewall test; relay.
+EXPOSE 21841/tcp 443/tcp 80/tcp 17553/udp 17554/udp 17555/udp 17560/udp
 ENTRYPOINT ["paradise-server"]

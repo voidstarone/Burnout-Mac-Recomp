@@ -61,3 +61,17 @@ path = "fuzz_targets/relay.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "web_http"
+path = "fuzz_targets/web_http.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "web_form"
+path = "fuzz_targets/web_form.rs"
+test = false
+doc = false
+bench = false

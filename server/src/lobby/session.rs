@@ -13,25 +13,34 @@
 //! carried inside the runtime's TLS 1.3 tunnel (docs/ONLINE-SECURITY.md, rule 3).
 
 use super::connection::{Rejection, Responder};
+use super::fields::FieldLimits;
+use super::friend_messages::{FfluRequest, FupdRequest, FFLU, FUPD};
+use super::friend_service::FriendService;
+use super::game_messages::{
+    codes, game_reply, GamePush, GdelRequest, GpscRequest, GqwkRequest, GseaCancel, GsetKick, GsetRequest,
+    GsetSettings, ServerSeat, GDEL, GLEA, GPSC, GQWK, GSEA, GSET,
+};
+use super::mailboxes::{Mailbox, Mailboxes};
+use super::messages::{
+    keepalive_ping, ussv_reply, AcctReply, AcctRequest, AddrRequest, AuthReply, AuthRequest, BuddyTarget,
+    ClientConfigReply, Credentials, FgetRequest, FuprRequest, HchkRequest, NewsItemReply, NewsRequest, PersReply,
+    PersRequest, PingReply, RentRequest, SeleReply, SeleRequest, SkeyReply, SkeyRequest, SlstReply, SlstRequest,
+    StatsRequest, UserSettings, UsldReply, UsldRequest, UssvRequest, WhoPush, ACCT, ADDR, AUTH, FGET, FUPR, HCHK, NEWS,
+    PERS, PING, RENT, SELE, SERVER_SKEY_LEN, SKEY, SLST, USLD, USSV,
+};
+use super::packet::Packet;
 use super::password;
 use crate::accounts::{AccountError, AccountName, AccountStore, CompanionSlot, VerifiedAccount};
 use crate::clock::WallClock;
+use crate::games::{GameDirectory, GameError, GameView, Player};
 use crate::login_tokens::{LoginToken, LoginTokenStore};
-use crate::throttle::LoginThrottle;
+use crate::news::NewsLink;
+use crate::random::Entropy;
+use crate::relay::{virtual_address, Relay, Ticket};
+use crate::settings::UserSettingsStore;
+use crate::login_guard::{loggable_name, LoginGuard};
 use std::net::IpAddr;
 use std::sync::Arc;
-use super::fields::FieldLimits;
-use super::game_messages::{codes, game_reply, GamePush, GdelRequest, GpscRequest, GqwkRequest, GseaCancel, GsetKick, GsetRequest, GsetSettings, ServerSeat, GDEL, GPSC, GQWK, GLEA, GSEA, GSET};
-use super::mailboxes::{Mailbox, Mailboxes};
-use crate::games::{GameDirectory, GameError, GameView, Player};
-use crate::relay::{virtual_address, Relay, Ticket};
-use super::messages::{
-    AcctReply, AcctRequest, AddrRequest, AuthReply, AuthRequest, Credentials, AUTH, PersReply, PersRequest, PERS, FgetReply, FgetRequest, FGET, NewsItemReply, BuddyTarget, ClientConfigReply, NewsRequest, SeleReply, SeleRequest, SkeyReply, SkeyRequest,
-    keepalive_ping, FuprRequest, FUPR, HchkRequest, HCHK, StatsRequest, PingReply, RentRequest, SlstReply, PING, SlstRequest, RENT, UsldReply, UsldRequest, SLST, UserSettings, UssvRequest, WhoPush, ussv_reply, USLD, USSV, ACCT, ADDR, NEWS, SELE, SERVER_SKEY_LEN, SKEY,
-};
-use super::packet::Packet;
-use crate::random::Entropy;
-use crate::settings::UserSettingsStore;
 
 /// What the session has seen so far. Each handshake request is accepted once.
 #[derive(Clone, Copy, Debug, Default)]
@@ -50,7 +59,7 @@ const MAX_AUTH_ATTEMPTS: u32 = 5;
 #[derive(Clone)]
 pub struct LobbyServices {
     pub accounts: Arc<dyn AccountStore>,
-    pub logins: Arc<LoginThrottle>,
+    pub logins: Arc<LoginGuard>,
     /// New accounts per address and in total (rule 11).
     pub signups: Arc<crate::signups::SignupLimit>,
     /// "Remember me" tokens, issued with every login (rule 7).
@@ -59,6 +68,10 @@ pub struct LobbyServices {
     pub wall_clock: Arc<dyn WallClock>,
     /// Sent in news item 8.
     pub buddy: BuddyTarget,
+    /// Where the news page is, sent in news item 8; `None` sends no news.
+    pub news: Option<NewsLink>,
+    /// Friends lists, presence and game invites.
+    pub friends: FriendService,
     pub settings: Arc<dyn UserSettingsStore>,
     pub games: Arc<GameDirectory>,
     pub mailboxes: Arc<Mailboxes>,
@@ -138,6 +151,8 @@ impl<E: Entropy> LobbySession<E> {
         self.mailbox = Some(self.services.mailboxes.open(account.id));
         self.services.relay.issue(Ticket(relay_ticket), account.id);
         self.relay_ticket = Some(Ticket(relay_ticket));
+        // Signed in: friends may be notified (sign_off in Drop pairs with it).
+        self.services.friends.sign_on(account.id);
         Ok(vec![PersReply { persona, lobby_key, relay_ticket }.to_packet(), who.to_packet()])
     }
 
@@ -180,17 +195,18 @@ impl<E: Entropy> LobbySession<E> {
 
     /// The account when name and password match, throttled per account and
     /// per address (rule 6).
+    fn loggable<'a>(&self, name: &'a AccountName) -> &'a str {
+        loggable_name(self.services.accounts.as_ref(), name)
+    }
+
     fn check_password(&self, name: &[u8], encoded_password: &[u8]) -> Option<VerifiedAccount> {
         let key = self.server_key.expect("handshake done, so skey was answered");
-        let address_key = format!("addr:{}", self.peer);
         let Ok(name) = AccountName::parse(name) else {
-            self.services.logins.record_failure(&[&address_key]);
+            self.services.logins.address_failed(self.peer);
             return None;
         };
-        let account_key = format!("acct:{}", name.as_str().to_ascii_lowercase());
-        let keys = [account_key.as_str(), address_key.as_str()];
-        if !self.services.logins.allowed(&keys) {
-            eprintln!("security: login refused, throttled: {} from {}", name.as_str(), self.peer);
+        if !self.services.logins.allowed(&name, self.peer) {
+            eprintln!("security: login refused, throttled: {} from {}", self.loggable(&name), self.peer);
             return None;
         }
         let verified = password::decode(&key, encoded_password)
@@ -198,14 +214,12 @@ impl<E: Entropy> LobbySession<E> {
             .and_then(|password| self.services.accounts.verify(&name, &password));
         match verified {
             Some(account) => {
-                // Only the account's count is cleared: one good login must not reset
-                // the count for an address that has been guessing at other accounts.
-                self.services.logins.record_success(&[&account_key]);
+                self.services.logins.succeeded(&name, self.peer);
                 Some(account)
             }
             None => {
-                eprintln!("security: login failed: {} from {}", name.as_str(), self.peer);
-                self.services.logins.record_failure(&keys);
+                eprintln!("security: login failed: {} from {}", self.loggable(&name), self.peer);
+                self.services.logins.failed(&name, self.peer);
                 None
             }
         }
@@ -214,8 +228,7 @@ impl<E: Entropy> LobbySession<E> {
     /// The account a saved login token belongs to. The token is used up
     /// either way; failures count against the address like a wrong password.
     fn check_token(&self, token: &LoginToken) -> Option<VerifiedAccount> {
-        let address_key = format!("addr:{}", self.peer);
-        if !self.services.logins.allowed(&[&address_key]) {
+        if !self.services.logins.address_allowed(self.peer) {
             eprintln!("security: token login refused, throttled: {}", self.peer);
             return None;
         }
@@ -226,7 +239,7 @@ impl<E: Entropy> LobbySession<E> {
             .and_then(|id| self.services.accounts.find(id));
         if account.is_none() {
             eprintln!("security: token login failed from {}", self.peer);
-            self.services.logins.record_failure(&[&address_key]);
+            self.services.logins.address_failed(self.peer);
         }
         account
     }
@@ -236,8 +249,7 @@ impl<E: Entropy> LobbySession<E> {
     /// owner's token stays usable; failures count against the address like a
     /// wrong password.
     fn check_companion(&self, owner_token: &LoginToken, slot: CompanionSlot, name: Option<&AccountName>) -> Option<VerifiedAccount> {
-        let address_key = format!("addr:{}", self.peer);
-        if !self.services.logins.allowed(&[&address_key]) {
+        if !self.services.logins.address_allowed(self.peer) {
             eprintln!("security: companion login refused, throttled: {}", self.peer);
             return None;
         }
@@ -252,7 +264,7 @@ impl<E: Entropy> LobbySession<E> {
         };
         if account.is_none() {
             eprintln!("security: companion login failed from {}", self.peer);
-            self.services.logins.record_failure(&[&address_key]);
+            self.services.logins.address_failed(self.peer);
         }
         account
     }
@@ -268,18 +280,21 @@ impl<E: Entropy> LobbySession<E> {
         let reply = match (AccountName::parse(&request.name), password::decode(&key, &request.encoded_password)) {
             (_, Err(_)) => AcctReply::BadPassword,
             (Err(_), _) => AcctReply::BadName,
-            (Ok(_), Ok(_)) if !self.services.signups.allows(self.peer) => {
-                eprintln!("security: sign-up refused, limit reached: {}", self.peer);
-                return Err(reject(&"sign-up limit reached"));
-            }
-            (Ok(name), Ok(password)) => match self.services.accounts.create(&name, &password) {
-                Ok(_) => {
-                    self.services.signups.record(self.peer);
-                    AcctReply::Created { name: name.as_str().to_owned() }
+            (Ok(name), Ok(password)) => {
+                let Some(slot) = self.services.signups.reserve(self.peer) else {
+                    eprintln!("security: sign-up refused, limit reached: {}", self.peer);
+                    return Err(reject(&"sign-up limit reached"));
+                };
+                match self.services.accounts.create(&name, &password) {
+                    Ok(_) => {
+                        slot.keep();
+                    self.services.logins.succeeded(&name, self.peer);
+                        AcctReply::Created { name: name.as_str().to_owned() }
+                    }
+                    Err(AccountError::NameTaken) => AcctReply::NameTaken,
+                    Err(error @ (AccountError::Internal(_) | AccountError::NotAnOwner)) => return Err(reject(&error)),
                 }
-                Err(AccountError::NameTaken) => AcctReply::NameTaken,
-                Err(error @ (AccountError::Internal(_) | AccountError::NotAnOwner)) => return Err(reject(&error)),
-            },
+            }
         };
         Ok(vec![reply.to_packet()])
     }
@@ -437,6 +452,25 @@ impl<E: Entropy> LobbySession<E> {
         Ok(self.game_outcome(GPSC, self.services.games.create(player, request.settings)))
     }
 
+    /// The friends requests: `fget`, `fupd`, `fflu`, `fupr`.
+    fn friends(&self, packet: &Packet) -> Result<Vec<Packet>, Rejection> {
+        let reject = |reason: &dyn std::fmt::Display| Rejection::new(packet.command, reason);
+        let me = match (&self.logged_in, &self.persona) {
+            (Some(account), Some(_)) => account.id,
+            _ => return Err(reject(&"no persona picked")),
+        };
+        let friends = &self.services.friends;
+        Ok(match packet.command {
+            FGET => {
+                FgetRequest::parse(packet, &self.limits).map_err(|e| reject(&e))?;
+                friends.list(me)
+            }
+            FUPD => vec![friends.update(me, &FupdRequest::parse(packet, &self.limits).map_err(|e| reject(&e))?)],
+            FFLU => vec![friends.flags(me, &FfluRequest::parse(packet, &self.limits).map_err(|e| reject(&e))?)],
+            _ => vec![friends.set_presence(me, &FuprRequest::parse(packet, &self.limits).map_err(|e| reject(&e))?)],
+        })
+    }
+
     /// `usld`: the logged-in user's settings, empty if never saved.
     fn load_settings(&self, packet: &Packet) -> Result<Vec<Packet>, Rejection> {
         let reject = |reason: &dyn std::fmt::Display| Rejection::new(packet.command, reason);
@@ -493,15 +527,16 @@ impl<E: Entropy> Responder for LobbySession<E> {
                 self.server_key = Some(key);
                 Ok(vec![SkeyReply { key }.to_packet()])
             }
-            NEWS => {
-                match NewsRequest::parse(packet, &self.limits).map_err(|e| reject(&e))? {
-                    NewsRequest::ClientConfig => {
-                        Self::once(&mut self.handshake.news, packet)?;
-                        Ok(vec![ClientConfigReply::default().to_packet()])
-                    }
-                    NewsRequest::Item(item) => Ok(vec![NewsItemReply { item, buddy: self.services.buddy }.to_packet()]),
+            NEWS => match NewsRequest::parse(packet, &self.limits).map_err(|e| reject(&e))? {
+                NewsRequest::ClientConfig => {
+                    Self::once(&mut self.handshake.news, packet)?;
+                    Ok(vec![ClientConfigReply::default().to_packet()])
                 }
-            }
+                NewsRequest::Item(item) => {
+                    Ok(vec![NewsItemReply { item, buddy: self.services.buddy, news: self.services.news.as_ref() }
+                        .to_packet()])
+                }
+            },
             SELE if !self.handshake_done() => Err(reject(&"before the handshake")),
             SELE => {
                 let accepted = SeleRequest::parse(packet, &self.limits).map_err(|e| reject(&e))?;
@@ -512,11 +547,7 @@ impl<E: Entropy> Responder for LobbySession<E> {
             AUTH if !self.handshake_done() => Err(reject(&"before the handshake")),
             AUTH => self.log_in(packet),
             PERS => self.pick_persona(packet),
-            FGET if self.persona.is_none() => Err(reject(&"no persona picked")),
-            FGET => {
-                let request = FgetRequest::parse(packet, &self.limits).map_err(|e| reject(&e))?;
-                Ok(vec![FgetReply { tag: request.tag }.to_packet()])
-            }
+            FGET | FUPD | FFLU | FUPR => self.friends(packet),
             SLST if self.logged_in.is_none() => Err(reject(&"not logged in")),
             SLST => {
                 SlstRequest::parse(packet, &self.limits).map_err(|e| reject(&e))?;
@@ -528,8 +559,6 @@ impl<E: Entropy> Responder for LobbySession<E> {
                 PingReply::parse(packet, &self.limits).map_err(|e| reject(&e))?;
                 Ok(Vec::new())
             }
-            FUPR if self.persona.is_none() => Err(reject(&"no persona picked")),
-            FUPR => Ok(vec![FuprRequest::parse(packet, &self.limits).map_err(|e| reject(&e))?.reply()]),
             HCHK if self.logged_in.is_none() => Err(reject(&"not logged in")),
             HCHK => Ok(vec![HchkRequest::parse(packet, &self.limits).map_err(|e| reject(&e))?.reply()]),
             command if StatsRequest::COMMANDS.contains(&command) => {
@@ -568,6 +597,9 @@ impl<E: Entropy> Drop for LobbySession<E> {
     fn drop(&mut self) {
         if let Some(account) = &self.logged_in {
             self.leave_game(account.id);
+            if self.persona.is_some() {
+                self.services.friends.sign_off(account.id);
+            }
         }
         if let Some(mailbox) = &self.mailbox {
             self.services.mailboxes.close(mailbox);
@@ -581,18 +613,27 @@ impl<E: Entropy> Drop for LobbySession<E> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lobby::packet::Tag;
     use crate::accounts::MemoryAccounts;
-    use crate::lobby::messages::{ACCT, WHO};
     use crate::lobby::game_messages::{GLEA, GSET, MGM};
-    use crate::throttle::{SystemClock, ThrottlePolicy};
+    use crate::lobby::messages::{ACCT, WHO};
+    use crate::lobby::packet::Tag;
     use crate::random::FixedEntropy;
+    use crate::throttle::{SystemClock, ThrottlePolicy};
 
     fn services(accounts: Arc<dyn AccountStore>) -> LobbyServices {
         let games = Arc::new(GameDirectory::default());
-        let logins = LoginThrottle::new(ThrottlePolicy::default(), SystemClock);
+        let logins = LoginGuard::standard(SystemClock);
+        let mailboxes = Arc::new(Mailboxes::default());
+        let friends = FriendService::new(
+            accounts.clone(),
+            Arc::new(crate::friends::MemoryFriends::default()),
+            Arc::new(crate::lobby::friend_activity::FriendActivity::default()),
+            mailboxes.clone(),
+        );
         LobbyServices {
             accounts,
+            news: Some(NewsLink::new(std::net::Ipv4Addr::LOCALHOST, 17552, 1_800_000_000)),
+            friends,
             logins: Arc::new(logins),
             signups: Arc::new(crate::signups::SignupLimit::new(Default::default(), SystemClock)),
             login_tokens: Arc::new(crate::login_tokens::MemoryLoginTokens::new(FixedEntropy(0x5c))),
@@ -601,7 +642,7 @@ mod tests {
             settings: Arc::new(crate::settings::MemorySettings::default()),
             relay: Arc::new(Relay::new(games.clone(), Default::default())),
             games,
-            mailboxes: Arc::new(Mailboxes::default()),
+            mailboxes,
             server_seat: ServerSeat { user_id: 0x7fff_0000, address: std::net::Ipv4Addr::LOCALHOST },
         }
     }
@@ -870,7 +911,7 @@ mod tests {
     }
 
     #[test]
-    fn repeated_failures_lock_the_account_across_connections() {
+    fn repeated_failures_from_one_address_lock_the_account_across_connections() {
         let accounts: Arc<dyn AccountStore> = Arc::new(MemoryAccounts::new(FixedEntropy(1)));
         handshaken(accounts.clone()).respond(&acct("Racer", b"hunter2")).unwrap();
         let shared = services(accounts);
@@ -981,5 +1022,49 @@ mod tests {
         let bad = Packet::new(SKEY, Tag::ZERO, b"SKEY=nothex\n\0".to_vec());
         assert!(session.respond(&bad).is_err());
         assert!(session.respond(&captured()[1]).is_ok());
+    }
+
+    #[test]
+    fn friends_over_the_lobby() {
+        use crate::lobby::friend_messages::{FFLU, FUP, FUPD};
+        let accounts: Arc<dyn AccountStore> = Arc::new(MemoryAccounts::new(FixedEntropy(1)));
+        for name in ["Alpha", "Bravo"] {
+            handshaken(accounts.clone()).respond(&acct(name, b"hunter2")).unwrap();
+        }
+        let shared = services(accounts);
+        let fget = Packet::new(FGET, Tag::ZERO, b"TAG=F\n\0".to_vec());
+        assert!(handshaken_with(shared.clone()).respond(&fget).is_err(), "needs a persona");
+        let mut alpha = playing(&shared, "Alpha");
+        let mut bravo = playing(&shared, "Bravo");
+        assert_eq!(alpha.respond(&fget).unwrap()[0].body, b"F=\n\0");
+
+        let add = Packet::new(FUPD, Tag::ZERO, b"TAG=F\nADD=bravo\n\0".to_vec());
+        assert_eq!(alpha.respond(&add).unwrap(), vec![Packet::new(FUPD, Tag::ZERO, vec![0])]);
+        let pushed = bravo.pushes();
+        assert_eq!((pushed[0].command, pushed[0].body.as_slice()), (FUP, &b"FLUP=1\nPRES=\n\0"[..]));
+        assert_eq!(bravo.respond(&fget).unwrap()[0].body, b"F=Alpha,1\n\0");
+
+        let accept = Packet::new(FFLU, Tag::ZERO, b"TAG=F\nACPT=Alpha\n\0".to_vec());
+        assert_eq!(bravo.respond(&accept).unwrap()[0].code, Tag::ZERO);
+        alpha.pushes();
+        let fupr = Packet::new(FUPR, Tag::ZERO, b"PRES=1\nJOIN=1\n\0".to_vec());
+        assert_eq!(bravo.respond(&fupr).unwrap()[0].code, Tag::ZERO);
+        assert_eq!(alpha.pushes().last().unwrap().body, b"FLUP=0\nPRES=Bravo,9\n\0");
+        drop(bravo);
+        assert_eq!(
+            alpha.pushes().last().unwrap().body,
+            b"FLUP=0\nPRES=Bravo,0\n\0",
+            "offline when the connection ends"
+        );
+        assert_eq!(alpha.respond(&fget).unwrap()[0].body, b"F=Bravo,0\n\0");
+    }
+
+    #[test]
+    fn settings_item_points_at_the_news_page() {
+        let mut session = session();
+        let item = Packet::new(NEWS, Tag::ZERO, b"NAME=8\n\0".to_vec());
+        let reply = session.respond(&item).unwrap();
+        let body = String::from_utf8(reply[0].body.clone()).unwrap();
+        assert!(body.contains("\nNEWS_URL=http://127.0.0.1:17552/news\nNEWS_DATE=1800000000\n"), "{body}");
     }
 }

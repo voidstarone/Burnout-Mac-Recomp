@@ -120,6 +120,35 @@ Security therefore comes from what the **server** decides and checks.
     passwords, tokens or full packet contents. Even the development `serve` log, which dumps
     packets, prints only the field names of `acct`, `auth` and `pass`.
 
+### Website and notifications
+
+21. The website (`server/src/web/`) is HTTPS only (TLS 1.3, HSTS); port 80 only redirects to the
+    configured origin and serves ACME challenge files. Requests for another `Host` are refused.
+22. Web sessions follow rule 7: random 256-bit tokens, stored as hashes, in `__Host-` cookies
+    (`Secure`, `HttpOnly`, `SameSite`), replaced at every log-in, ended on the server at log-out;
+    a password change or "log out everywhere" ends every other session, the game's login tokens
+    and every push subscription of the account (whoever held a session keeps nothing).
+23. Every state-changing request is a POST with a CSRF token bound to the visitor's cookie, from
+    the site's own origin. Pages carry a strict CSP (no inline code, no framing) and escape every
+    value they show.
+24. Answers do not tell whether an account exists (log-in, "add friend"); where they must (a
+    taken name at sign-up), attempts are throttled. Website log-ins and sign-ups count in the same
+    throttles as the game's (`server/src/login_guard.rs`): per address, per account and address,
+    and per account with a large allowance that never locks out an address the player recently
+    logged in from, so a stranger cannot keep a player out. Sign-up places are taken atomically.
+    Nobody learns they were blocked: their requests stay pending on their side, unseen by the
+    blocker. A full list of someone else's answers like any request. Failed log-ins log the typed
+    name only when it is an account's (people type passwords into the name field).
+26. Every connection has absolute deadlines (TLS handshake 10 s, each web request 20 s) enforced
+    on every socket read and write, so a client trickling bytes cannot hold a connection open
+    (slow-loris). Port 80 has its own connection limits. Each signed-in player has a budget of
+    changes (30 at once, then one per 10 s), since each rewrites a file.
+25. The server sends Web Push messages only to HTTPS endpoints of known push services (no
+    redirects, no proxy, one spelling per endpoint, and names that resolve to private, loopback,
+    link-local or shared addresses are refused), so a subscription cannot point it into a private
+    network. A push service gets 3 s to accept a connection. Payloads are
+    encrypted for the browser (RFC 8291); the VAPID private key stays in the data folder.
+
 ### Anti-cheat (server side)
 
 14. **The server is authoritative for everything it stores**: accounts, friends, progression,
@@ -165,4 +194,7 @@ Security therefore comes from what the **server** decides and checks.
 | Lobby keep-alive (`~png`), idle timeout, packets per minute (11) | done |
 | Relay (5): virtual addresses, per-connection ticket, same-game only, rate limit, fuzzed | built (plain UDP, ticket from the TLS lobby connection); two-player peer link not up yet |
 | Game directory, join/leave updates between players | done (`server/src/games.rs`, `lobby/mailboxes.rs`) |
+| Website: HTTPS, sessions, CSRF, headers, throttles, strict parser, fuzzed (21–24) | done (`server/src/web`, fuzz targets `web_http`, `web_form`) |
+| Connection deadlines against slow clients, change budget per player (26) | done (`server/src/serving.rs` `DeadlineStream`, `server/src/web/action_limit.rs`) |
+| Web Push: endpoint allowlist, encryption, VAPID, debounce, blocks respected (25) | done (`server/src/push`) |
 | Sessions, result checks (7, 13–20) | to do, built in with each server component |

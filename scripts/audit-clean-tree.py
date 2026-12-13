@@ -35,6 +35,8 @@ SELF_REL = Path("scripts/audit-clean-tree.py")
 # Explicitly allowlisted curated README screenshots.
 ALLOWED_IMAGE_PATTERNS = (
     re.compile(r"^docs/images/[a-z0-9-]+\.jpg$"),
+    # The website's own icons (original artwork; iOS home-screen apps need PNG).
+    re.compile(r"^server/src/web/static/[a-z0-9-]+\.png$"),
 )
 
 # The seed list is addresses only (one 0x%08X per line plus comments).

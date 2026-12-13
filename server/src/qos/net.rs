@@ -2,6 +2,7 @@
 
 use super::http::{self, HttpError, QosHttpRequest, QosPath};
 use super::service::{self, QosService, Ticket, MAX_PROBE_LEN};
+use crate::news::News;
 use crate::random::Entropy;
 use crate::serving::{StreamService, TimedStream};
 use std::io;
@@ -14,9 +15,20 @@ use std::time::Duration;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The answer to one parsed request.
-fn answer<E: Entropy + Send>(service: &QosService<E>, peer: IpAddr, request: &QosHttpRequest) -> Vec<u8> {
+fn answer<E: Entropy + Send>(
+    service: &QosService<E>,
+    news: Option<&News>,
+    peer: IpAddr,
+    request: &QosHttpRequest,
+) -> Vec<u8> {
     let ports = service.ports();
     let body = match request.path {
+        QosPath::News => {
+            return match news {
+                Some(news) => http::text_response(&news.page()),
+                None => http::error_response(&HttpError::NotFound),
+            }
+        }
         QosPath::Qos => service.start_probes(peer).map(|t| service::qos_xml(t, ports)),
         QosPath::Firewall => service.start_firewall(peer).map(|t| service::firewall_xml(t, ports)),
         QosPath::Firetype => {
@@ -47,6 +59,7 @@ fn serve_http<E: Entropy + Send>(
     stream: &mut dyn TimedStream,
     peer: IpAddr,
     service: &QosService<E>,
+    news: Option<&News>,
     log: &dyn Fn(&str),
     log_replies: bool,
 ) -> io::Result<()> {
@@ -69,7 +82,7 @@ fn serve_http<E: Entropy + Send>(
     let response = match &parsed {
         Ok(request) => {
             log(&format!("{:?} {}", request.path, request_line(&received)));
-            let response = answer(service, peer, request);
+            let response = answer(service, news, peer, request);
             if log_replies {
                 // Development log: the ticket in the reply, to match against probes.
                 let text = String::from_utf8_lossy(&response);
@@ -93,10 +106,11 @@ fn request_line(received: &[u8]) -> String {
     String::from_utf8_lossy(line).into_owned()
 }
 
-/// The QoS HTTP service (`/qos/qos`, `/qos/firewall`, `/qos/firetype`):
-/// one request per connection.
+/// The QoS HTTP service (`/qos/qos`, `/qos/firewall`, `/qos/firetype`) and
+/// the news page: one request per connection.
 pub struct QosHttpService<E: Entropy + Send> {
     service: Arc<QosService<E>>,
+    news: Option<News>,
     log: Arc<dyn Fn(&str) + Send + Sync>,
     /// Log each reply body (with its ticket): local development only.
     log_replies: bool,
@@ -104,13 +118,19 @@ pub struct QosHttpService<E: Entropy + Send> {
 
 impl<E: Entropy + Send> QosHttpService<E> {
     pub fn new(service: Arc<QosService<E>>, log: Arc<dyn Fn(&str) + Send + Sync>, log_replies: bool) -> Self {
-        Self { service, log, log_replies }
+        Self { service, news: None, log, log_replies }
+    }
+
+    /// Serves `news` at [`crate::news::NEWS_PATH`] too.
+    pub fn with_news(mut self, news: News) -> Self {
+        self.news = Some(news);
+        self
     }
 }
 
 impl<E: Entropy + Send + Sync> StreamService for QosHttpService<E> {
     fn serve(&self, stream: &mut dyn TimedStream, peer: SocketAddr, _id: u64) {
-        if let Err(e) = serve_http(stream, peer.ip(), &self.service, &*self.log, self.log_replies) {
+        if let Err(e) = serve_http(stream, peer.ip(), &self.service, self.news.as_ref(), &*self.log, self.log_replies) {
             (self.log)(&format!("connection error: {e}"));
         }
     }
