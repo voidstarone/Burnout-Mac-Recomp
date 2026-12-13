@@ -20,6 +20,7 @@ pub mod private_file;
 pub mod push;
 pub mod qos;
 pub mod random;
+pub mod recovery_codes;
 pub mod relay;
 pub mod relay_recording;
 pub mod serving;

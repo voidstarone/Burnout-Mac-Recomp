@@ -59,6 +59,7 @@ use paradise_server::qos::net as qos_net;
 use paradise_server::qos::net::QosHttpService;
 use paradise_server::qos::service::{QosPorts, QosService};
 use paradise_server::random::OsEntropy;
+use paradise_server::recovery_codes::MemoryRecoveryCodes;
 use paradise_server::relay::{Relay, RelayLimits};
 use paradise_server::serving::spawn_tls_listener;
 use paradise_server::serving::{spawn_plain_listener, ListenerLimits, StreamService, TimedStream};
@@ -116,6 +117,7 @@ const DEFAULT_WEB_PORT: u16 = 443;
 const DEFAULT_WEB_REDIRECT_PORT: u16 = 80;
 /// Files of the website, beside the accounts unless given.
 const DEFAULT_WEB_SESSIONS: &str = "web-sessions.txt";
+const DEFAULT_RECOVERY_CODES: &str = "recovery-codes.txt";
 const DEFAULT_PUSH_SUBSCRIPTIONS: &str = "push-subscriptions.txt";
 const DEFAULT_VAPID_KEY: &str = "vapid-key.txt";
 const DEFAULT_ACME_WEBROOT: &str = "acme";
@@ -520,6 +522,9 @@ fn run_serve(args: ServeArgs) -> std::io::Result<()> {
                 .map_err(std::io::Error::other)?
                 .with_limits(SESSION_LIFETIME_SECS, MAX_SESSIONS_PER_USER);
             println!("{} web sessions loaded from {}", sessions.len(), sessions_path.display());
+            let recovery_path = args.accounts.with_file_name(DEFAULT_RECOVERY_CODES);
+            let recovery = MemoryRecoveryCodes::open(OsEntropy, &recovery_path).map_err(std::io::Error::other)?;
+            println!("{} recovery codes loaded from {}", recovery.len(), recovery_path.display());
             let services = SiteServices {
                 accounts: Arc::clone(&accounts),
                 friends: friends.clone(),
@@ -531,6 +536,7 @@ fn run_serve(args: ServeArgs) -> std::io::Result<()> {
                 ),
                 sessions: Arc::new(sessions),
                 game_tokens: Arc::clone(&login_tokens),
+                recovery: Arc::new(recovery),
                 wall_clock: Arc::clone(&wall_clock),
                 push,
             };

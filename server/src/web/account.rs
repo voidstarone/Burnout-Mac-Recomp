@@ -15,8 +15,9 @@
 use super::form::Form;
 use super::html::{self, csrf_field, notice, page, Section, Tone};
 use super::http::Response;
+use super::recovery;
 use super::site::{address_key, Site, Visit};
-use crate::accounts::{AccountError, AccountName};
+use crate::accounts::{AccountError, AccountName, UserId, VerifiedAccount};
 use crate::lobby::password::{Password, MAX_PASSWORD_LEN};
 use crate::login_guard::loggable_name;
 
@@ -24,11 +25,12 @@ use crate::login_guard::loggable_name;
 pub const MIN_WEB_PASSWORD_LEN: usize = 8;
 
 const WRONG_LOGIN: &str = "Wrong name or password.";
-const THROTTLED: &str = "Too many attempts. Wait a few minutes, then try again.";
-const BUSY: &str = "The server is busy. Try again in a moment.";
+pub(super) const THROTTLED: &str = "Too many attempts. Wait a few minutes, then try again.";
+pub(super) const BUSY: &str = "The server is busy. Try again in a moment.";
+pub(super) const FAILED: &str = "Something went wrong. Try again later.";
 
 /// Why a new password is refused.
-fn new_password_problem(name: &str, password: &str, confirm: &str) -> Option<String> {
+pub(super) fn new_password_problem(name: &str, password: &str, confirm: &str) -> Option<String> {
     if password != confirm {
         return Some("The two passwords differ.".to_owned());
     }
@@ -49,7 +51,7 @@ fn new_password_problem(name: &str, password: &str, confirm: &str) -> Option<Str
     None
 }
 
-fn field<'a>(form: &'a Form, name: &str) -> &'a str {
+pub(super) fn field<'a>(form: &'a Form, name: &str) -> &'a str {
     form.get(name).unwrap_or("")
 }
 
@@ -125,7 +127,7 @@ pub fn signup(site: &Site, visit: &mut Visit, form: &Form) -> Response {
             services.logins.succeeded(&name, visit.peer);
             eprintln!("[web] account {} (user {id}) created from {}", name.as_str(), visit.peer);
             match services.accounts.find(id).map(|account| site.start_session(visit, account)) {
-                Some(Ok(())) => Response::see_other("/friends?m=welcome"),
+                Some(Ok(())) => recovery::first_code(site, visit, id, None, "/friends?m=welcome"),
                 _ => Response::see_other("/login?m=created"),
             }
         }
@@ -152,6 +154,7 @@ pub fn login_page(site: &Site, visit: &Visit, code: Option<&str>, problem: Optio
 <label>Password <input type="password" name="password" required maxlength="{max}" autocomplete="current-password"></label>
 <button type="submit">Log in</button>
 </form>
+<p><a href="/forgot">Forgot your password?</a></p>
 <p>New to Paradise City? <a href="/signup">Sign up</a>.</p>
 </section>"#,
         csrf = csrf_field(&csrf),
@@ -189,8 +192,7 @@ pub fn login(site: &Site, visit: &mut Visit, form: &Form) -> Response {
                 Ok(()) => Response::see_other("/friends"),
                 Err(e) => {
                     eprintln!("[web] session not started: {e}");
-                    login_page(site, visit, None, Some("Something went wrong. Try again later."), shown_name)
-                        .with_status(500)
+                    login_page(site, visit, None, Some(FAILED), shown_name).with_status(500)
                 }
             }
         }
@@ -214,6 +216,7 @@ pub fn account_page(site: &Site, visit: &Visit, code: Option<&str>, problem: Opt
         }
         _ => String::new(),
     };
+    let recovery = recovery::account_section(site, account, &csrf);
     let main = format!(
         r#"<h1>Account</h1>
 {message}
@@ -234,6 +237,7 @@ pub fn account_page(site: &Site, visit: &Visit, code: Option<&str>, problem: Opt
 <button type="submit">Change password</button>
 </form>
 </section>
+{recovery}
 <section class="card">
 <h2>Sessions</h2>
 <p>Lost a device, or logged in somewhere shared? Log out of every browser and the game's saved log-in, and stop notifications on every device.</p>
@@ -251,14 +255,39 @@ pub fn account_page(site: &Site, visit: &Visit, code: Option<&str>, problem: Opt
 /// Ends every web session, game token and push subscription of the
 /// visitor's account: whoever held a session before keeps nothing, not even
 /// notifications about the player's friends.
-fn revoke_everything(site: &Site, visit: &Visit) -> Result<(), String> {
-    let Some(account) = &visit.account else {
-        return Ok(());
-    };
-    site.services.sessions.revoke_user(account.id).map_err(|e| e.to_string())?;
-    site.services.game_tokens.revoke_user(account.id).map_err(|e| e.to_string())?;
+pub(super) fn revoke_everything(site: &Site, user: UserId) -> Result<(), String> {
+    site.services.sessions.revoke_user(user).map_err(|e| e.to_string())?;
+    site.services.game_tokens.revoke_user(user).map_err(|e| e.to_string())?;
     if let Some(push) = &site.services.push {
-        push.store.remove_all(account.id).map_err(|e| e.to_string())?;
+        push.store.remove_all(user).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// Checks the signed-in player's current password from the form's
+/// `current` field, counting a wrong one in the login throttle. The error
+/// is the account page to answer with.
+pub(super) fn check_current_password(
+    site: &Site,
+    visit: &Visit,
+    account: &VerifiedAccount,
+    form: &Form,
+) -> Result<(), Response> {
+    let services = &site.services;
+    if !services.logins.allowed(&account.name, visit.peer) {
+        return Err(account_page(site, visit, None, Some(THROTTLED)).with_status(429));
+    }
+    let current_ok = match Password::new(field(form, "current").as_bytes()) {
+        Ok(current) => match site.hashing.run(|| services.accounts.verify(&account.name, &current)) {
+            Some(verified) => verified.is_some_and(|verified| verified.id == account.id),
+            None => return Err(account_page(site, visit, None, Some(BUSY)).with_status(503)),
+        },
+        Err(_) => false,
+    };
+    if !current_ok {
+        eprintln!("[web] security: wrong current password: {} from {}", account.name.as_str(), visit.peer);
+        services.logins.failed(&account.name, visit.peer);
+        return Err(account_page(site, visit, None, Some("Your current password is wrong.")));
     }
     Ok(())
 }
@@ -268,28 +297,12 @@ pub fn change_password(site: &Site, visit: &mut Visit, form: &Form) -> Response 
         return Response::see_other("/login");
     };
     let services = &site.services;
-    if !services.logins.allowed(&account.name, visit.peer) {
-        return account_page(site, visit, None, Some(THROTTLED)).with_status(429);
-    }
     if let Some(problem) = new_password_problem(account.name.as_str(), field(form, "password"), field(form, "confirm"))
     {
         return account_page(site, visit, None, Some(&problem));
     }
-    let current_ok = match Password::new(field(form, "current").as_bytes()) {
-        Ok(current) => match site.hashing.run(|| services.accounts.verify(&account.name, &current)) {
-            Some(verified) => verified.is_some_and(|verified| verified.id == account.id),
-            None => return account_page(site, visit, None, Some(BUSY)).with_status(503),
-        },
-        Err(_) => false,
-    };
-    if !current_ok {
-        eprintln!(
-            "[web] security: password change with a wrong password: {} from {}",
-            account.name.as_str(),
-            visit.peer
-        );
-        services.logins.failed(&account.name, visit.peer);
-        return account_page(site, visit, None, Some("Your current password is wrong."));
+    if let Err(response) = check_current_password(site, visit, &account, form) {
+        return response;
     }
     let Ok(new) = Password::new(field(form, "password").as_bytes()) else {
         return account_page(site, visit, None, Some("That password won't work in the game."));
@@ -298,12 +311,12 @@ pub fn change_password(site: &Site, visit: &mut Visit, form: &Form) -> Response 
         None => return account_page(site, visit, None, Some(BUSY)).with_status(503),
         Some(Err(e)) => {
             eprintln!("[web] password change failed: {e}");
-            return account_page(site, visit, None, Some("Something went wrong. Try again later.")).with_status(500);
+            return account_page(site, visit, None, Some(FAILED)).with_status(500);
         }
         Some(Ok(())) => {}
     }
     eprintln!("[web] security: password changed: {} from {}", account.name.as_str(), visit.peer);
-    if let Err(e) = revoke_everything(site, visit) {
+    if let Err(e) = revoke_everything(site, account.id) {
         eprintln!("[web] {e}");
     }
     match site.start_session(visit, account) {
@@ -313,9 +326,12 @@ pub fn change_password(site: &Site, visit: &mut Visit, form: &Form) -> Response 
 }
 
 pub fn log_out_everywhere(site: &Site, visit: &mut Visit) -> Response {
-    if let Err(e) = revoke_everything(site, visit) {
+    let Some(account) = &visit.account else {
+        return Response::see_other("/login");
+    };
+    if let Err(e) = revoke_everything(site, account.id) {
         eprintln!("[web] {e}");
-        return site.message_page(visit, 500, "Not done", "Something went wrong. Try again later.");
+        return site.message_page(visit, 500, "Not done", FAILED);
     }
     site.end_session(visit);
     Response::see_other("/login?m=everywhere")

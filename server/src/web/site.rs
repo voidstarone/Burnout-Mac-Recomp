@@ -18,7 +18,7 @@ use super::csrf::CsrfKey;
 use super::form::{cookie, Form};
 use super::html::{self, page, Section, Viewer};
 use super::http::{Method, Request, Response};
-use super::{account, assets, friends, notifications};
+use super::{account, assets, friends, notifications, recovery};
 use crate::accounts::{AccountStore, VerifiedAccount};
 use crate::clock::WallClock;
 use crate::lobby::friend_service::FriendService;
@@ -27,6 +27,7 @@ use crate::login_tokens::{LoginToken, LoginTokenStore};
 use crate::push::subscriptions::{EndpointPolicy, PushStore};
 use crate::push::FriendNotifier;
 use crate::random::Entropy;
+use crate::recovery_codes::RecoveryCodeStore;
 use crate::signups::SignupLimit;
 use crate::throttle::LoginThrottle;
 use std::net::IpAddr;
@@ -112,6 +113,8 @@ pub struct SiteServices {
     pub sessions: Arc<dyn LoginTokenStore>,
     /// The game's "remember me" tokens, ended with a password change.
     pub game_tokens: Arc<dyn LoginTokenStore>,
+    /// Codes that reset a forgotten password (hashes only).
+    pub recovery: Arc<dyn RecoveryCodeStore>,
     pub wall_clock: Arc<dyn WallClock>,
     pub push: Option<PushFeature>,
 }
@@ -348,15 +351,18 @@ impl Site {
             (true, "/") => home(self, visit),
             (true, "/signup") if signed_in => Response::see_other("/friends"),
             (true, "/login") if signed_in => Response::see_other("/friends"),
+            (true, "/forgot") if signed_in => Response::see_other("/account"),
             (true, "/signup") => account::signup_page(self, visit, None, ""),
             (false, "/signup") => account::signup(self, visit, &form),
             (true, "/login") => account::login_page(self, visit, request.query_code("m"), None, ""),
             (false, "/login") => account::login(self, visit, &form),
+            (true, "/forgot") => recovery::forgot_page(self, visit, None, ""),
+            (false, "/forgot") => recovery::forgot(self, visit, &form),
             (false, "/logout") => {
                 self.end_session(visit);
                 Response::see_other("/login?m=logged-out")
             }
-            (_, "/account" | "/account/password" | "/account/everywhere")
+            (_, "/account" | "/account/password" | "/account/recovery" | "/account/everywhere")
             | (
                 _,
                 "/friends" | "/friends/add" | "/friends/accept" | "/friends/remove" | "/friends/block"
@@ -380,6 +386,7 @@ impl Site {
             }
             (true, "/account") => account::account_page(self, visit, request.query_code("m"), None),
             (false, "/account/password") => account::change_password(self, visit, &form),
+            (false, "/account/recovery") => recovery::new_code(self, visit, &form),
             (false, "/account/everywhere") => account::log_out_everywhere(self, visit),
             (true, "/friends") => friends::friends_page(self, visit, request.query_code("m"), request.query_code("n")),
             (false, "/friends/add") => friends::add(self, visit, &form),

@@ -10,7 +10,8 @@
 //! Push API. Security measures are listed in docs/ONLINE-SERVER.md
 //! ("Website") and in each module: [`http`] (parsing limits), [`site`]
 //! (host, origin, CSRF and session checks), [`csrf`], [`account`]
-//! (passwords, throttling, no account probing), [`server`] (timeouts,
+//! (passwords, throttling, no account probing), [`recovery`]
+//! (forgotten passwords), [`server`] (timeouts,
 //! security headers).
 
 pub mod account;
@@ -22,6 +23,7 @@ pub mod friends;
 pub mod html;
 pub mod http;
 pub mod notifications;
+pub mod recovery;
 pub mod server;
 pub mod site;
 

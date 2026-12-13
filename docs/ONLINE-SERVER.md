@@ -29,7 +29,8 @@ game ──UDP──────────────────────
   server keeps Argon2id hashes only, and allows 3 new accounts per address per
   day (1000 in total), counted together for both.
 - The website at `https://burnout.example.com` (same process, same accounts
-  and friends): sign up, log in, change password, manage friends, and turn on
+  and friends): sign up, log in, change or reset a forgotten password with a
+  recovery code, manage friends, and turn on
   notifications for when a friend starts playing (see "Website" below).
 
 ## What you need
@@ -171,8 +172,8 @@ site: both use the same account, friends, login-token and push files, through
 the same in-memory stores, so a friend request made on the site shows in the
 game's Friends menu at once and the other way round.
 
-- **Pages**: sign up, log in / log out, account (change password, log out
-  everywhere), friends (send, accept, decline, cancel, remove, block, unblock;
+- **Pages**: sign up, log in / log out, forgot password, account (change
+  password, new recovery code, log out everywhere), friends (send, accept, decline, cancel, remove, block, unblock;
   who is online), notifications (on/off for the account, this device on/off,
   test, remove all devices). Server-rendered HTML; the one script,
   `/app.js`, handles the browser's Push API. A web app manifest and icons make
@@ -205,6 +206,14 @@ Security measures (rules in [ONLINE-SECURITY.md](ONLINE-SECURITY.md)):
   log-in (no session fixation); log-out ends it on the server. A password
   change or "log out everywhere" ends every other web session, the game's
   "remember me" tokens and every notification subscription of the account.
+- Recovery codes (accounts keep no e-mail): 20 symbols of Crockford base 32
+  (100 random bits), one per account, shown once at sign-up, after a reset,
+  and when the player asks the account page for a new one (which needs the
+  current password). Only the BLAKE2s hash is stored (`recovery-codes.txt`,
+  0600). "Forgot password" takes name, code and new password; it ends
+  everything a password change ends and replaces the code. Wrong codes count
+  in the login throttle with wrong passwords, and a wrong code and an
+  unknown name get the same answer.
 - CSRF: every POST needs a token that is a keyed MAC of the visitor's own
   cookie, must come from the site's origin (`Origin`, else `Sec-Fetch-Site`)
   and must be a form; otherwise 403 and nothing happens.
@@ -266,8 +275,9 @@ Android: not yet. The Android front end needs the same TLS proxy (an
 - **Data**: `/srv/paradise/accounts.txt` (names, user IDs, Argon2id hashes;
   split-screen companion accounts end with `companion=<owner ID>/<player>`),
   `login-tokens.txt` (hashes of "remember me" tokens), `friends.txt`,
-  `push-subscriptions.txt`, `vapid-key.txt` and `web-sessions.txt` (hashes of
-  website sessions). Back up `accounts.txt`, `friends.txt`,
+  `push-subscriptions.txt`, `vapid-key.txt`, `web-sessions.txt` (hashes of
+  website sessions) and `recovery-codes.txt` (hashes of forgotten-password
+  codes). Back up `accounts.txt`, `friends.txt`, `recovery-codes.txt`,
   `push-subscriptions.txt` and `vapid-key.txt`; losing `login-tokens.txt` or
   `web-sessions.txt` only makes players log in once more. Game lists, player settings and keep-alive state are in
   memory and reset on restart.

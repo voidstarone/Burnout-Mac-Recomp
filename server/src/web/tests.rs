@@ -18,6 +18,7 @@ use crate::push::subscriptions::tests::{AUTH, P256DH};
 use crate::push::subscriptions::{EndpointPolicy, MemoryPushStore, PushStore};
 use crate::push::FriendNotifier;
 use crate::random::OsEntropy;
+use crate::recovery_codes::{MemoryRecoveryCodes, RecoveryCodeStore};
 use crate::signups::{SignupLimit, SignupPolicy};
 use crate::throttle::{LoginThrottle, ThrottlePolicy};
 use std::net::{IpAddr, Ipv4Addr};
@@ -40,6 +41,7 @@ struct World {
     friends: FriendService,
     game_tokens: Arc<dyn LoginTokenStore>,
     push: Arc<dyn PushStore>,
+    recovery: Arc<dyn RecoveryCodeStore>,
 }
 
 fn world() -> World {
@@ -52,6 +54,7 @@ fn world() -> World {
     );
     let game_tokens: Arc<dyn LoginTokenStore> = Arc::new(MemoryLoginTokens::new(OsEntropy));
     let push: Arc<dyn PushStore> = Arc::new(MemoryPushStore::default());
+    let recovery: Arc<dyn RecoveryCodeStore> = Arc::new(MemoryRecoveryCodes::new(OsEntropy));
     let (notifier, _worker) =
         FriendNotifier::spawn(Arc::clone(&push), sender(201).0, SystemClock, Arc::new(|_: &str| {}));
     let services = SiteServices {
@@ -66,6 +69,7 @@ fn world() -> World {
         probes: LoginThrottle::new(ThrottlePolicy { free_failures: 3, ..Default::default() }, SystemClock),
         sessions: Arc::new(MemoryLoginTokens::new(OsEntropy).with_limits(3600, 4)),
         game_tokens: Arc::clone(&game_tokens),
+        recovery: Arc::clone(&recovery),
         wall_clock: Arc::new(Clock),
         push: Some(PushFeature {
             store: Arc::clone(&push),
@@ -75,7 +79,7 @@ fn world() -> World {
         }),
     };
     let site = Site::new(ORIGIN, services, Box::new(OsEntropy)).unwrap();
-    World { site, accounts, friends, game_tokens, push }
+    World { site, accounts, friends, game_tokens, push, recovery }
 }
 
 /// A browser: keeps cookies, reads the CSRF token from the last page.
@@ -179,12 +183,95 @@ fn location(response: &Response) -> &str {
     response.header("location").unwrap_or("")
 }
 
+/// The recovery code a page shows, if it shows one.
+fn recovery_code(response: &Response) -> Option<String> {
+    let page = body(response);
+    let start = page.find(r#"class="recovery-code">"#)? + 22;
+    Some(page[start..start + page[start..].find('<')?].to_owned())
+}
+
+fn forgot(browser: &mut Browser, name: &str, code: &str, password: &str) -> Response {
+    browser.get("/forgot");
+    browser.post("/forgot", &[("name", name), ("code", code), ("password", password), ("confirm", password)])
+}
+
+#[test]
+fn a_recovery_code_resets_a_forgotten_password() {
+    let world = world();
+    let mut phone = Browser::new(&world, 40);
+    let code = recovery_code(&phone.signup("Racer", "takedown99")).unwrap();
+    let id = world.accounts.find_by_name(&AccountName::parse(b"Racer").unwrap()).unwrap().id;
+    let game_token = world.game_tokens.issue(id, 1_800_000_000).unwrap();
+
+    let mut stranger = Browser::new(&world, 41);
+    assert!(body(&stranger.get("/login")).contains(r#"href="/forgot""#), "the log-in page links to it");
+    let wrong = forgot(&mut stranger, "Racer", "AAAA-AAAA-AAAA-AAAA-AAAA", "newpass123");
+    let unknown = forgot(&mut stranger, "Nobody", &code, "newpass123");
+    assert_eq!((wrong.status, unknown.status), (401, 401));
+    let strip = |r: &Response| body(r).replace("Racer", "").replace("Nobody", "");
+    let without_csrf = |s: &str| s.lines().filter(|l| !l.contains("csrf")).collect::<Vec<_>>().join("\n");
+    assert_eq!(without_csrf(&strip(&wrong)), without_csrf(&strip(&unknown)), "no difference for an unknown name");
+    assert!(!stranger.has_session());
+
+    let mut laptop = Browser::new(&world, 42);
+    let typed = code.to_lowercase().replace('-', " ");
+    let reset = forgot(&mut laptop, "racer", &typed, "newpass123");
+    assert_eq!(reset.status, 200);
+    let new_code = recovery_code(&reset).expect("a new code is shown");
+    assert_ne!(new_code, code);
+    assert!(laptop.has_session(), "the reset signs this browser in");
+    assert_eq!(phone.get("/account").status, 303, "other browsers are signed out");
+    assert_eq!(world.game_tokens.owner(&game_token, 1_800_000_001), None, "the game's saved log-in ends");
+    let name = AccountName::parse(b"Racer").unwrap();
+    assert!(world.accounts.verify(&name, &Password::new(b"newpass123").unwrap()).is_some());
+    assert_eq!(forgot(&mut Browser::new(&world, 43), "Racer", &code, "again12345").status, 401, "a code works once");
+    assert_eq!(laptop.get("/forgot").status, 303, "signed-in players go to their account page");
+}
+
+#[test]
+fn wrong_recovery_codes_count_with_wrong_passwords() {
+    let world = world();
+    let code = recovery_code(&Browser::new(&world, 44).signup("Racer", "takedown99")).unwrap();
+    let mut browser = Browser::new(&world, 45);
+    for _ in 0..3 {
+        browser.login("Racer", "nottheone");
+    }
+    for _ in 0..3 {
+        forgot(&mut browser, "Racer", "AAAA-AAAA-AAAA-AAAA-AAAA", "newpass123");
+    }
+    assert_eq!(forgot(&mut browser, "Racer", &code, "newpass123").status, 429, "the address is locked out");
+    let name = AccountName::parse(b"Racer").unwrap();
+    assert!(world.accounts.verify(&name, &Password::new(b"takedown99").unwrap()).is_some(), "nothing changed");
+}
+
+#[test]
+fn the_account_page_makes_a_new_recovery_code() {
+    let world = world();
+    let name = AccountName::parse(b"OldTimer").unwrap();
+    let id = world.accounts.create(&name, &Password::new(b"takedown99").unwrap()).unwrap();
+    let mut browser = Browser::new(&world, 46);
+    browser.login("OldTimer", "takedown99");
+    assert!(body(&browser.get("/account")).contains("no recovery code"), "an account from before recovery codes");
+    let wrong = browser.post("/account/recovery", &[("current", "nottheone")]);
+    assert!(body(&wrong).contains("current password is wrong"));
+    assert!(!world.recovery.has_code(id));
+    let first = recovery_code(&browser.post("/account/recovery", &[("current", "takedown99")])).unwrap();
+    assert!(!body(&browser.get("/account")).contains("no recovery code"));
+    let second = recovery_code(&browser.post("/account/recovery", &[("current", "takedown99")])).unwrap();
+    assert_eq!(forgot(&mut Browser::new(&world, 47), "OldTimer", &first, "newpass123").status, 401, "replaced");
+    assert_eq!(forgot(&mut Browser::new(&world, 48), "OldTimer", &second, "newpass123").status, 200);
+    assert_eq!(Browser::new(&world, 49).post("/account/recovery", &[("current", "newpass123")]).status, 403);
+}
+
 #[test]
 fn forms_from_before_log_in_are_refused_after_it() {
     // The session rotates at log-in, and with it the CSRF binding.
     let world = world();
     let mut browser = Browser::new(&world, 20);
-    browser.signup("Racer", "takedown99");
+    browser.get("/signup");
+    let before = browser.csrf.clone();
+    browser.post("/signup", &[("name", "Racer"), ("password", "takedown99"), ("confirm", "takedown99")]);
+    browser.csrf = before;
     assert_eq!(browser.post("/friends/add", &[("name", "Other")]).status, 403);
     browser.get("/friends");
     assert_eq!(browser.post("/friends/add", &[("name", "Other")]).status, 303);
@@ -195,7 +282,9 @@ fn signup_logs_in_and_the_account_works_in_the_game() {
     let world = world();
     let mut browser = Browser::new(&world, 1);
     let response = browser.signup("Racer", "takedown99");
-    assert_eq!((response.status, location(&response)), (303, "/friends?m=welcome"));
+    assert_eq!(response.status, 200, "the recovery code page");
+    assert!(recovery_code(&response).is_some());
+    assert!(body(&response).contains(r#"href="/friends?m=welcome""#));
     assert!(browser.has_session());
     assert!(!browser.cookies.iter().any(|(n, _)| n == ANON_COOKIE), "the anonymous cookie is dropped");
     assert!(body(&browser.get("/friends")).contains("Welcome") || browser.get("/friends").status == 200);
@@ -217,7 +306,7 @@ fn signup_rules() {
     browser.get("/signup");
     let mismatch = browser.post("/signup", &[("name", "Racer"), ("password", "takedown99"), ("confirm", "takedown98")]);
     assert_eq!(mismatch.status, 422);
-    assert_eq!(browser.signup("Racer", "takedown99").status, 303);
+    assert_eq!(browser.signup("Racer", "takedown99").status, 200);
     let mut other = Browser::new(&world, 3);
     let taken = other.signup("RACER", "takedown99");
     assert_eq!(taken.status, 409);
@@ -228,7 +317,7 @@ fn signup_rules() {
 fn signups_per_address_are_capped() {
     let world = world();
     for i in 0..3 {
-        assert_eq!(Browser::new(&world, 4).signup(&format!("Racer{i}"), "takedown99").status, 303);
+        assert_eq!(Browser::new(&world, 4).signup(&format!("Racer{i}"), "takedown99").status, 200);
     }
     assert_eq!(Browser::new(&world, 4).signup("Racer9", "takedown99").status, 429);
 }
